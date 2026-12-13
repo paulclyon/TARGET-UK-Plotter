@@ -39,7 +39,8 @@ required_base_pkgs <- c(
   "lubridate",
   "withr",
   "scrutiny",
-  "svDialogs"
+  "svDialogs",
+  "yulab.utils"
 )
 
 # FIXME Install LaTeX packages to make PDF from HTML
@@ -63,7 +64,7 @@ options(repos=r)})
 # Install the packages
 for (pkg in c(required_base_pkgs,required_latex_pkgs)) {
   if (!require(pkg, character.only = TRUE)) {
-    install.packages(pkg, dependencies = c("Depends", "Imports", "LinkingTo"))
+    install.packages(pkg, dependencies = c("Depends", "Imports", "LinkingTo"), type = "binary")
     library(pkg, character.only = TRUE)
   }
 }
@@ -85,6 +86,31 @@ if (tinytex::check_installed("framed") == FALSE) {
     tinytex::install_tinytex()
   }
 }
+
+# Use RStudio's native Pandoc on Apple Silicon rather than an Intel Anaconda copy.
+if (identical(Sys.info()[["sysname"]], "Darwin")) {
+  pandoc_arch <- if (grepl("aarch64|arm64", R.version$arch)) {
+    "aarch64"
+  } else {
+    "x86_64"
+  }
+  
+  pandoc_dir <- file.path(
+    "/Applications/RStudio.app/Contents/Resources/app/quarto/bin/tools",
+    pandoc_arch
+  )
+  
+  if (file.exists(file.path(pandoc_dir, "pandoc"))) {
+    Sys.setenv(RSTUDIO_PANDOC = pandoc_dir)
+    
+    path_entries <- strsplit(Sys.getenv("PATH"), ":", fixed = TRUE)[[1]]
+    path_entries <- path_entries[
+      !startsWith(path_entries, "/opt/anaconda3")
+    ]
+    Sys.setenv(PATH = paste(path_entries, collapse = ":"))
+  }
+}
+
 
 # logger function if stderr = TRUE then it goes to stderr, otherwise stdout, may want to update this to use the ShinyApp
 logger <- function(msg, stderr = FALSE, logOnlyAsDebug = FALSE)

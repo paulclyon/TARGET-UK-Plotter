@@ -9,6 +9,7 @@ processData <- function()
   colnames(dataIntegrity.df) <<- dataIntegrityColNames
   notForRxButRxdCount <<- 0
   noRefsProcessed <<- 0
+  imaging.followup.list <<- list()
   
   # Crunch the Referral Data
   deceased = as.integer()
@@ -21,6 +22,7 @@ processData <- function()
   for (i in 1:patientCount)
   {
     ptID <- studyData$Study$Participant_ID[i]
+    patient.imaging.dates <- as.Date(character())
     
     # If the patient ID is all zeros e.g. 0, 00, 000 etc then we assume its a dummy patient, and we skip it...
     ptIDInteger = strtoi(ptID)
@@ -261,7 +263,8 @@ processData <- function()
             {
               date_of_last_imaging_fu <- thisImagingDate
             }
-            
+            patient.imaging.dates <- c(patient.imaging.dates, thisImagingDate)
+
             # If this row shows local tumour progression...
             # 
             # Original simple coding before improvements for:
@@ -514,7 +517,6 @@ processData <- function()
           if (thisTumourType %in% c("P", "S", "B", "U"))
           {
             diagnosis_type <- thisTumourType
-            logger(paste0("FIXME: updating ********** this tumour type = ",thisTumourType))
           }
           else
           {
@@ -1043,47 +1045,148 @@ processData <- function()
         }
       }
       
-      # The renal function follow-up data
-      thisRenalFn.df <- data.frame()
-      renalFnTableJSON <- getDataEntry("fu_renal_function_follow_up", i, F)
-      if (!is.na(renalFnTableJSON) && str_length(renalFnTableJSON) > 0)
-      {
-        renalFnMatrix <- jsonlite::fromJSON(renalFnTableJSON)
-        thisRenalFn.df <- do.call(rbind,lapply(renalFnMatrix, unlist))
-        thisRenalFn.df <- as.data.frame(thisRenalFn.df, stringsAsFactors = FALSE)
-        colnames(thisRenalFn.df) <- renalFnColNames
-        rownames(thisRenalFn.df) <- NULL
-        thisRenalFn.df <- thisRenalFn.df[apply(thisRenalFn.df, 1, function(row) any(!is.na(row) & trimws(row) != "")), ] # Remove rows which are empty
-        if (nrow(thisRenalFn.df) > 0)
-        {
-          renalFn.df <<- rbind(
-            renalFn.df,
-            cbind(
-              data.frame(
-                PtID = rep(ptID, nrow(thisRenalFn.df)),
-                Organ = rep(organForRx, nrow(thisRenalFn.df)),
-                DiagnosisType = rep(diagnosis_type, nrow(thisRenalFn.df)),
-                Diagnosis1o = rep(diagnosis_1o, nrow(thisRenalFn.df)),
-                Diagnosis2o = rep(diagnosis_2o, nrow(thisRenalFn.df)),
-                DiagnosisBn = rep(diagnosis_bn, nrow(thisRenalFn.df)),
-                DiagnosisUn = rep(diagnosis_un, nrow(thisRenalFn.df))
-              ),
-              thisRenalFn.df
-            )
-          )
-        }
-      }
+      # ============================================================
+      # Renal function follow-up data
+      # Read both the original and new renal function tables
+      # and combine them, removing exact duplicate rows
+      # ============================================================
       
-      # The renal function follow-up data
-      thisRenalFn.df <- data.frame()
+      logger(
+        paste0(
+          "RENAL IMPORT: PtID=", ptID,
+          " i=", i,
+          " iRef=", iRef,
+          " pt_ref_count=", pt_ref_count
+        ), logOnlyAsDebug=TRUE
+      )
       
-      # ############################################### FIXME this is a temporary hack whilst we migrate data from one table to another then can be deleted to end of fn
-      # Read both renal function follow-up tables
-      renalFnJSON_0 <- getDataEntry("fu_renal_function_follow_up", i, F)
-      renalFnJSON_1 <- getDataEntry("fu_renal_function_follow_up_1", i, F)
+      renalFnJSON_0 <- getDataEntry(
+        "fu_renal_function_follow_up", i, F
+      )
+      
+      renalFnJSON_1 <- getDataEntry(
+        "fu_renal_function_follow_up_1", i, F
+      )
       
       renalFnTables <- list()
       
+      # Read both tables
+      for (renalFnJSON in list(renalFnJSON_0, renalFnJSON_1))
+      {
+        if (!is.na(renalFnJSON) && str_length(renalFnJSON) > 0)
+        {
+          renalFnMatrix <- jsonlite::fromJSON(renalFnJSON)
+          
+          if (length(renalFnMatrix) > 0)
+          {
+            tmp.df <- do.call(
+              rbind,
+              lapply(renalFnMatrix, unlist)
+            )
+            
+            tmp.df <- as.data.frame(
+              tmp.df,
+              stringsAsFactors = FALSE
+            )
+            
+            colnames(tmp.df) <- renalFnColNames
+            rownames(tmp.df) <- NULL
+            
+            # Remove completely empty rows
+            tmp.df <- tmp.df[
+              apply(
+                tmp.df,
+                1,
+                function(row)
+                  any(!is.na(row) & trimws(row) != "")
+              ),
+              ,
+              drop = FALSE
+            ]
+            
+            if (nrow(tmp.df) > 0)
+            {
+              renalFnTables[[length(renalFnTables) + 1]] <- tmp.df
+            }
+          }
+        }
+      }
+      
+      # Combine the two tables and append to renalFn.df
+      if (length(renalFnTables) > 0)
+      {
+        thisRenalFn.df <- do.call(rbind, renalFnTables)
+        rownames(thisRenalFn.df) <- NULL
+        
+        # ------------------------------------------------------------
+        # Remove duplicate measurements between the two renal tables.
+        # Within this patient, Date + eGFR identifies the measurement.
+        # ------------------------------------------------------------
+        
+        thisRenalFn.df <- thisRenalFn.df[
+          !duplicated(
+            thisRenalFn.df[, c("Date", "eGFR")]
+          ),
+          ,
+          drop = FALSE
+        ]
+        
+        # Add patient / referral information
+        thisRenalFn.df <- cbind(
+          data.frame(
+            PtID = rep(ptID, nrow(thisRenalFn.df)),
+            Organ = rep(organForRx, nrow(thisRenalFn.df)),
+            DiagnosisType = rep(diagnosis_type, nrow(thisRenalFn.df)),
+            Diagnosis1o = rep(diagnosis_1o, nrow(thisRenalFn.df)),
+            Diagnosis2o = rep(diagnosis_2o, nrow(thisRenalFn.df)),
+            DiagnosisBn = rep(diagnosis_bn, nrow(thisRenalFn.df)),
+            DiagnosisUn = rep(diagnosis_un, nrow(thisRenalFn.df))
+          ),
+          thisRenalFn.df
+        )
+        
+        # ------------------------------------------------------------
+        # Only append measurements that are not already present
+        # for this patient.
+        # ------------------------------------------------------------
+        
+        if (nrow(renalFn.df) == 0)
+        {
+          renalFn.df <<- thisRenalFn.df
+        }
+        else
+        {
+          already_present <- paste(
+            as.character(renalFn.df$PtID),
+            as.character(renalFn.df$Date),
+            as.character(renalFn.df$eGFR),
+            sep = "|"
+          )
+          
+          candidate_keys <- paste(
+            as.character(thisRenalFn.df$PtID),
+            as.character(thisRenalFn.df$Date),
+            as.character(thisRenalFn.df$eGFR),
+            sep = "|"
+          )
+          
+          new_rows <- thisRenalFn.df[
+            !(candidate_keys %in% already_present),
+            ,
+            drop = FALSE
+          ]
+          
+          if (nrow(new_rows) > 0)
+          {
+            renalFn.df <<- rbind(
+              renalFn.df,
+              new_rows
+            )
+          }
+        }
+      }
+      
+      renalFnTables <- list()
       for (renalFnJSON in list(renalFnJSON_0, renalFnJSON_1))
       {
         if (!is.na(renalFnJSON) && str_length(renalFnJSON) > 0)
@@ -1122,36 +1225,62 @@ processData <- function()
         thisRenalFn.df <- do.call(rbind, renalFnTables)
         rownames(thisRenalFn.df) <- NULL
         
-        # Remove duplicate dates.
-        # If the same date occurs in both tables, keep the first occurrence.
-        if ("Date" %in% names(thisRenalFn.df))
-        {
-          thisRenalFn.df <- thisRenalFn.df[
-            !duplicated(thisRenalFn.df$Date),
-            ,
-            drop = FALSE
-          ]
-        }
+        # Remove exact duplicates between _0 and _1
+        thisRenalFn.df <- thisRenalFn.df[
+          !duplicated(thisRenalFn.df),
+          ,
+          drop = FALSE
+        ]
         
         # Add patient / referral information
-        renalFn.df <<- rbind(
-          renalFn.df,
-          cbind(
-            data.frame(
-              PtID = rep(ptID, nrow(thisRenalFn.df)),
-              Organ = rep(organForRx, nrow(thisRenalFn.df)),
-              DiagnosisType = rep(diagnosis_type, nrow(thisRenalFn.df)),
-              Diagnosis1o = rep(diagnosis_1o, nrow(thisRenalFn.df)),
-              Diagnosis2o = rep(diagnosis_2o, nrow(thisRenalFn.df)),
-              DiagnosisBn = rep(diagnosis_bn, nrow(thisRenalFn.df)),
-              DiagnosisUn = rep(diagnosis_un, nrow(thisRenalFn.df))
-            ),
-            thisRenalFn.df
-          )
+        thisRenalFn.df <- cbind(
+          data.frame(
+            PtID = rep(ptID, nrow(thisRenalFn.df)),
+            Organ = rep(organForRx, nrow(thisRenalFn.df)),
+            DiagnosisType = rep(diagnosis_type, nrow(thisRenalFn.df)),
+            Diagnosis1o = rep(diagnosis_1o, nrow(thisRenalFn.df)),
+            Diagnosis2o = rep(diagnosis_2o, nrow(thisRenalFn.df)),
+            DiagnosisBn = rep(diagnosis_bn, nrow(thisRenalFn.df)),
+            DiagnosisUn = rep(diagnosis_un, nrow(thisRenalFn.df))
+          ),
+          thisRenalFn.df
         )
+        
+        # Only add rows that aren't already in renalFn.df
+        new_rows <- anti_join(
+          thisRenalFn.df,
+          renalFn.df,
+          by = names(thisRenalFn.df)
+        )
+        
+        if (nrow(new_rows) > 0)
+        {
+          renalFn.df <<- rbind(
+            renalFn.df,
+            new_rows
+          )
+        }
       }
       
+      # ============================================================
+      # Final renal measurement deduplication
+      # One renal measurement per PtID + Date + eGFR
+      # regardless of referral / organ
+      # ============================================================
+      
     } ########################## Ends the very long for loop for each referral for this patient
+
+    # Store the patient's imaging data
+    if (!is.na(date_of_first_rx) && length(patient.imaging.dates) > 0)
+    {
+      imaging.followup.list[[length(imaging.followup.list) + 1]] <<-
+        data.frame(
+          PtID = rep(ptID, length(patient.imaging.dates)),
+          ablation.date = rep(as.Date(date_of_first_rx), length(patient.imaging.dates)),
+          imaging.date = as.Date(patient.imaging.dates)
+        )
+    }
+  
     
     diagnosis_1o_Factors <<- levels(factor(rxdone_diagnosis_1o_list))    
     # This is a long list of all tumour sizes for all referrals

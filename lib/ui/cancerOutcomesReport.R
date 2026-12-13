@@ -27,6 +27,9 @@ cancerOutcomesReportTab <- function(id = NULL) {
           style = "display:flex; gap:10px;",
           numericInput("minMonthsFollowup", "MinFU(m)", value = 3, min = 1, max = 24, width = "60px"),
           numericInput("maxYearsFollowup", "MaxFU(y)", value = 5, min = 1, max = 20, width = "60px")
+        ),
+        div(
+          numericInput("dischargeMonths", "Min. Imaging F/U (months)", value = 12, min = 3, max = 60, step = 3)
         )
       ),
       column(
@@ -62,6 +65,7 @@ cancerOutcomesReportTab <- function(id = NULL) {
       column(
         width = 3,
         checkboxInput("recurrenceAllow2Rx", "+2xRx before LTP", value = TRUE),
+        checkboxInput("publicationReady",   "Short LTP Label (*)?", value = FALSE),
         checkboxInput("recurrenceIncludeMap", "+Postcode Map", value = FALSE),
         checkboxInput("cancerReportAnonymised", "Anonymise Report", value = TRUE),
         div(
@@ -187,9 +191,11 @@ cancerOutcomesReportServer <- function(input, output, session, api, plots)
       report_min_tumour_size          = input$cancerReportTumourSizeRange[1],
       report_max_tumour_size          = input$cancerReportTumourSizeRange[2],
       report_include_ignore_first_ltp = isTRUE(input$recurrenceAllow2Rx),
+      report_publication_ready        = isTRUE(input$publicationReady),
       report_include_postcode_map     = isTRUE(input$recurrenceIncludeMap),
       report_min_months_followup      = input$minMonthsFollowup,
       report_max_years_followup       = input$maxYearsFollowup,
+      report_min_months_imaging_followup = input$dischargeMonths,
       report_cancer_anonymised        = input$cancerReportAnonymised
     ))
   }

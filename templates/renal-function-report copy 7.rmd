@@ -1,0 +1,1688 @@
+---
+title: "TARGET-UK: Renal Function Report"
+output:
+  html_document:
+    toc: true
+    self_contained: true
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+params:
+  report_start_date: !r Sys.Date() - 365
+  report_end_date: !r Sys.Date()
+  report_organs: "All"
+  report_diagnosis_type: "All"
+  report_subtypes: ["All"]
+  report_genders: ["Female", "Male", "Unknown"]
+  report_modality: "All"
+  report_min_tumour_size: 0
+  report_max_tumour_size: 100
+  report_min_months_followup: 3
+  report_max_months_followup: 24
+  report_include_aki_bin: FALSE
+  report_renal_fn_anonymised: FALSE
+  report_renal_fn_pt_plots: FALSE
+---
+
+```{css, echo=FALSE}
+body { font-size: 14px; }
+table {
+  font-size: 13px;
+  width: 100% !important;
+  table-layout: auto;
+}
+th, td {
+  padding: 4px 8px !important;
+  font-size: 13px;
+}
+img { max-width: 100% !important; height: auto !important; }
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 8mm 6mm 8mm 6mm;
+  }
+  body {
+    font-size: 11px;
+    width: 198mm;
+  }
+  table {
+    font-size: 10px;
+    page-break-inside: avoid;
+    table-layout: auto;
+  }
+  th, td { padding: 2px 4px !important; font-size: 10px; }
+  img, .plot {
+    max-width: 196mm !important;
+    width: 196mm !important;
+    height: auto !important;
+    page-break-inside: avoid;
+  }
+  .figure {
+    max-width: 196mm !important;
+    page-break-inside: avoid;
+  }
+  h2 { page-break-before: auto; }
+}
+```
+
+```{r setup, include=FALSE}
+
+# =============================================================
+# BUGFIX SUMMARY (see chat reply for full explanation):
+#  1. Figure 1 was accidentally plotting the PAIRED dataset due
+#     to a variable-name collision (`renal.summary` reassigned
+#     mid-chunk). Fixed by using distinct names throughout:
+#     renal.summary.all (Fig 1) vs renal.summary.paired (Fig 2).
+#  2. Rx_number was computed via dense_rank() on the eGFR-joined,
+#     window-filtered data, so a treatment with zero qualifying
+#     eGFR measurements would silently shift later treatments down
+#     by one (e.g. a true 3rd treatment mislabelled as "2nd").
+#     Fixed: Rx_number is now derived once from the full
+#     final_renal_cohort (independent of eGFR availability) via
+#     `treatment_sequence`, then joined onto every downstream
+#     eGFR-level frame -- never recomputed.
+#  3. The Table 1 cohort funnel was non-monotonic (patient counts
+#     went up after a filter was applied) because different rows
+#     were computed from different, inconsistent source frames.
+#     Fixed: every funnel row is now a strict subset of the row
+#     above it, all derived from the single apply_renal_filters()
+#     pipeline output.
+#  4. The paired-mean plot (Fig 2) double-counted baseline data:
+#     it bound a synthetic one-row-per-treatment averaged
+#     baseline onto data that already contained the individual
+#     raw baseline measurements via the normal FollowUp binning.
+#     Fixed: removed the synthetic row; the existing
+#     within-treatment-then-across-treatment averaging already
+#     implements the method described in the figure captions.
+#  5. Figures 2 and 3 each built their own separate "paired"
+#     dataset/baseline with slightly different code paths.
+#     Fixed: both now read from one shared `renalFn_paired` +
+#     `baseline_paired`, computed once in this setup chunk.
+#  6. The single/two/three-treatment breakdown counted ALL of a
+#     patient's treatments from raw treatment_data, including
+#     ones excluded by the organ/modality/tumour-size filters.
+#     Fixed: now counted from final_renal_cohort (post-filter).
+#  7. Several ad-hoc debug snippets printed raw data frames
+#     directly into the rendered report (unassigned pipe /
+#     print() calls with no chunk guard). Removed.
+#  8. Removed dead code: filter_patient_rows()/filter_lesion_rows()
+#     (never called), unused cancer_ids, and duplicate
+#     re-declarations of renalFn_analysis / paired_rx_ids /
+#     n_egfr_raw that existed 2-3 times with slightly different
+#     (and therefore risk-of-drifting) logic.
+# =============================================================
+
+DEBUG_MODE <- toupper(Sys.getenv("DEBUG_MODE", unset = "FALSE")) == "TRUE"
+DEBUG_MODE <- TRUE
+
+if (isTRUE(DEBUG_MODE))
+{
+  options(error = function() {
+    debug_log("ERROR OCCURRED")
+    debug_log(paste(capture.output(traceback()), collapse = "\n"))
+  })
+}
+
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+knitr::opts_chunk$set(out.width = "100%")
+knitr::opts_chunk$set(fig.width = 10, fig.height = 5, dpi = 120)
+options(knitr.table.format = "html")
+
+library(dplyr)
+library(ggplot2)
+library(scales)
+library(kableExtra)
+library(htmltools)
+library(gridExtra)
+library(later)
+library(patchwork)
+library(ggrepel)
+
+report_start_date          <- params$report_start_date
+report_end_date            <- params$report_end_date
+report_organs              <- params$report_organs
+report_diagnosis_type      <- params$report_diagnosis_type
+report_subtypes            <- params$report_subtypes
+report_genders             <- params$report_genders
+report_modality            <- unique(params$report_modality)
+report_min_tumour_size     <- params$report_min_tumour_size
+report_max_tumour_size     <- params$report_max_tumour_size
+report_max_months_followup <- as.numeric(params$report_max_months_followup)
+report_min_months_followup <- as.numeric(params$report_min_months_followup)
+reportStart                <- as.Date(params$report_start_date)
+reportEnd                  <- as.Date(params$report_end_date)
+report_include_aki_bin     <- isTRUE(params$report_include_aki_bin)
+reportAnonymised           <- isTRUE(params$report_renal_fn_anonymised)
+reportIndividualPtPlots    <- isTRUE(params$report_renal_fn_pt_plots)
+
+if (is.null(report_modality) || length(report_modality) == 0)
+{
+  report_modality <- "All"
+}
+report_modality <- as.character(report_modality)
+if ("All" %in% report_modality) # If All selected, ignore other selections
+{
+  report_modality <- "All"
+}
+
+debug_log <- function(...) {
+  if (isTRUE(DEBUG_MODE)) {
+    txt <- paste(capture.output(...), collapse = "\n")
+    cat(txt, "\n", file = stderr())
+  }
+}
+
+debug_table <- function(label, x) {
+  if (isTRUE(DEBUG_MODE)) {
+    cat(label, "\n", file = stderr(), sep = "")
+    cat(capture.output(print(table(x, useNA = "ifany"))), sep = "\n", file = stderr())
+  }
+}
+
+filter_by_report_diagnosis <- function(d, report_diagnosis_type, report_subtypes) {
+  if (!is.data.frame(d) || nrow(d) == 0) return(d)
+  if (is.null(report_diagnosis_type) || identical(report_diagnosis_type, "All")) return(d)
+
+  if (is.null(report_subtypes)) report_subtypes <- "All"
+  report_subtypes <- setdiff(as.character(report_subtypes), "All")
+
+  if (report_diagnosis_type == "1o & 2o") {
+    return(
+      d |>
+        filter(
+          (DiagnosisType == "P" & Diagnosis1o %in% report_subtypes) |
+          (DiagnosisType == "S" & Diagnosis2o %in% report_subtypes)
+        )
+    )
+  }
+
+  diag_code <- switch(
+    report_diagnosis_type,
+    "Primary"   = "P",
+    "Secondary" = "S",
+    "Benign"    = "B",
+    "Unknown"   = "U",
+    ""
+  )
+
+  diag_col <- switch(
+    diag_code,
+    "P" = "Diagnosis1o",
+    "S" = "Diagnosis2o",
+    "B" = "DiagnosisBn",
+    "U" = "DiagnosisUn",
+    ""
+  )
+
+  if (nzchar(diag_col) && all(c("DiagnosisType", diag_col) %in% names(d))) {
+    d |>
+      filter(
+        DiagnosisType == diag_code,
+        .data[[diag_col]] %in% report_subtypes
+      )
+  } else {
+    d
+  }
+}
+
+# Builds FollowUp interval breaks/labels dynamically, scaled to
+# report_max_months_followup, rather than a fixed 5-year scaffold.
+# Always starts with a -6 to 0 month "Baseline" window, then 3/6-month
+# resolution out to 1 year, then yearly thereafter, truncated (and closed)
+# exactly at report_max_months_followup.
+build_followup_bins <- function(max_months_followup,
+                                include_aki_bin = FALSE) {
+
+  candidates <- c(0, 3, 6, 12, 24, 36, 48, 60, 72, 84, 96, 108, 120)
+
+  max_months_followup <- suppressWarnings(as.numeric(max_months_followup))
+
+  if (is.na(max_months_followup) || max_months_followup <= 0) {
+    max_months_followup <- 60
+  }
+
+  # 2 weeks expressed in months
+  aki_months <- 14 / 30.44
+
+  if (isTRUE(include_aki_bin)) {
+    candidates <- sort(unique(c(0, aki_months, candidates)))
+  }
+
+  breaks <- candidates[candidates <= max_months_followup]
+
+  if (length(breaks) == 0 || breaks[length(breaks)] < max_months_followup) {
+    breaks <- c(breaks, max_months_followup)
+  }
+
+  if (breaks[1] != 0) {
+    breaks <- c(0, breaks)
+  }
+
+  breaks <- unique(breaks)
+
+  # Prepend baseline window
+  breaks <- c(-6, breaks)
+
+  label_interval <- function(a, b) {
+
+    if (a == -6 && b == 0)
+      return("Baseline")
+
+    if (a == 0 && b < 1)
+      return("0-2 wk")
+
+    if (b == 3)
+      return("2 wk-3 m")
+
+    if (b <= 12)
+      return(paste0(round(a), "-", round(b), " m"))
+
+    if (a %% 12 == 0 && b %% 12 == 0)
+      return(paste0(a / 12, "-", b / 12, " y"))
+
+    paste0(round(a, 2), "-", round(b, 2), " m")
+  }
+
+  labels <- vapply(
+    seq_len(length(breaks) - 1),
+    function(i) label_interval(breaks[i], breaks[i + 1]),
+    character(1)
+  )
+
+  list(
+    breaks = breaks,
+    labels = labels
+  )
+}
+
+followup_bins <- build_followup_bins(report_max_months_followup, report_include_aki_bin)
+
+normalise_organs <- function(x) {
+  if (is.null(x) || length(x) == 0 || anyNA(x)) return("All")
+  if (length(x) == 1 && identical(x, "All")) return("All")
+  x
+}
+
+report_organs <- normalise_organs(report_organs)
+
+# ------------------------------------------------------------
+# Apply renal report filters in a single reproducible pipeline.
+# Every stage strictly narrows the previous stage's output, so
+# patient counts derived from these stages are guaranteed to be
+# monotonically non-increasing (fixes the non-monotonic funnel
+# bug in the old Table 1).
+# ------------------------------------------------------------
+
+apply_renal_filters <- function(df) {
+
+  if (!is.data.frame(df) || nrow(df) == 0) {
+    return(list(
+      raw = df, date = df, organ = df, diagnosis = df,
+      modality = df, tumour_size = df, final = df
+    ))
+  }
+
+  # Date filter
+  date_filtered <- df %>%
+    filter(
+      TreatmentDate >= reportStart,
+      TreatmentDate <= reportEnd
+    )
+
+  # Organ filter
+  if (identical(report_organs, "All")) {
+
+    organ_filtered <- date_filtered
+
+  } else {
+
+    organ_filtered <- date_filtered %>%
+      filter(
+        vapply(
+          Organ,
+          function(x) {
+            if (is.na(x)) return(FALSE)
+            organs <- trimws(unlist(strsplit(x, ",")))
+            all(organs %in% report_organs)
+          },
+          logical(1)
+        )
+      )
+  }
+
+  # Diagnosis filter
+  diagnosis_filtered <- filter_by_report_diagnosis(
+    organ_filtered,
+    report_diagnosis_type,
+    report_subtypes
+  )
+
+  # Modality filter
+  if (identical(report_modality, "All")) {
+
+    modality_filtered <- diagnosis_filtered
+
+  } else {
+
+    modality_filtered <- diagnosis_filtered %>%
+      filter(
+        vapply(
+          RxModality,
+          function(x) {
+            if (is.na(x)) return(FALSE)
+            any(vapply(report_modality, function(m) grepl(m, x, fixed = TRUE), logical(1)))
+          },
+          logical(1)
+        )
+      )
+  }
+
+  # Tumour size filter -- deliberately LAST.
+  # If tumour size is not specified on the treatment data it remains
+  # IN, not OUT. A treatment is excluded only if it has recorded
+  # tumour sizes and ANY of them fall outside the requested range.
+  if ("TumourSizes" %in% names(modality_filtered)) {
+
+    tumour_filtered <- modality_filtered %>%
+      dplyr::filter(
+        vapply(
+          TumourSizes,
+          function(x) {
+            if (is.na(x) || !nzchar(trimws(x))) return(TRUE)
+            sizes <- suppressWarnings(as.numeric(trimws(unlist(strsplit(x, ",")))))
+            all(!is.na(sizes) & dplyr::between(sizes, report_min_tumour_size, report_max_tumour_size))
+          },
+          logical(1)
+        )
+      )
+
+  } else {
+
+    tumour_filtered <- modality_filtered
+  }
+
+  list(
+    raw         = df,
+    date        = date_filtered,
+    organ       = organ_filtered,
+    diagnosis   = diagnosis_filtered,
+    modality    = modality_filtered,
+    tumour_size = tumour_filtered,
+    final       = tumour_filtered
+  )
+}
+
+# ------------------------------------------------------------
+# Base treatment-level cohort (one row per treatment episode)
+# ------------------------------------------------------------
+
+treatment_data <- if (exists("rxDoneData") && is.data.frame(rxDoneData)) {
+
+  rxDoneData %>%
+    dplyr::mutate(
+      TreatmentID   = ID,
+      PtID          = sub("-[0-9]+$", "", ID),
+      TreatmentDate = as.Date(RxDate)
+    )
+
+} else {
+  tibble::tibble(
+    TreatmentID   = character(),
+    PtID          = character(),
+    TreatmentDate = as.Date(character())
+  )
+}
+
+patient_data <- treatment_data
+
+# ------------------------------------------------------------
+# Master list of patients with ANY eGFR entry in the EDC
+# (this is the true, unfiltered "No. Patients with eGFR
+# measurement(s) in EDC" denominator used in Table 1, row 1)
+# ------------------------------------------------------------
+
+renal_egfr_ids <- if (exists("renalFn.df") && is.data.frame(renalFn.df)) {
+  renalFn.df %>%
+    filter(!is.na(eGFR)) %>%
+    dplyr::mutate(
+      PtID = as.character(PtID),
+      PtID = sub("-[0-9]+$", "", PtID)
+    ) %>%
+    distinct(PtID)
+} else {
+  tibble::tibble(PtID = character())
+}
+
+lesion_data <- if (exists("cancerPerLesionData") && is.data.frame(cancerPerLesionData)) {
+  cancerPerLesionData %>%
+    inner_join(
+      treatment_data %>% select(ID, TreatmentID, TreatmentDate),
+      by = "ID"
+    )
+} else {
+  data.frame()
+}
+
+if (!identical(report_organs, "All") && "Organ" %in% names(lesion_data)) {
+  lesion_data <- lesion_data %>% filter(Organ %in% report_organs)
+}
+
+if (!identical(report_modality, "All") && "RxModality" %in% names(lesion_data)) {
+  lesion_data <- lesion_data %>%
+    filter(grepl(paste(report_modality, collapse = "|"), RxModality))
+}
+
+# ------------------------------------------------------------
+# Build the final renal treatment cohort:
+#   date -> organ -> diagnosis -> modality -> tumour size
+# `raw_filtered` = treatments belonging to patients who have
+# ANY eGFR entry at all (row 2 of Table 1's funnel).
+# ------------------------------------------------------------
+
+raw_filtered <- treatment_data %>%
+  semi_join(renal_egfr_ids, by = "PtID")
+
+renal_filter_results <- apply_renal_filters(raw_filtered)
+
+date_filtered      <- renal_filter_results$date
+organ_filtered     <- renal_filter_results$organ
+diagnosis_filtered <- renal_filter_results$diagnosis
+modality_filtered  <- renal_filter_results$modality
+tumour_filtered    <- renal_filter_results$tumour_size
+
+final_renal_cohort <- tumour_filtered %>%
+  distinct(TreatmentID, PtID, TreatmentDate)
+
+final_patient_ids <- final_renal_cohort %>% distinct(PtID)
+
+debug_log("Final renal treatment episodes:", n_distinct(final_renal_cohort$TreatmentID))
+debug_log("Final renal patients:", n_distinct(final_renal_cohort$PtID))
+
+# Apply the modality filter to `patient_data` too, purely so the
+# "Modality" row in Report Parameters displays correctly via fmt_modality().
+if (!identical(report_modality, "All") && "RxModality" %in% names(patient_data)) {
+  patient_data <- patient_data %>%
+    filter(
+      vapply(
+        RxModality,
+        function(x) {
+          if (is.na(x)) return(FALSE)
+          any(vapply(report_modality, function(m) grepl(m, x, fixed = TRUE), logical(1)))
+        },
+        logical(1)
+      )
+    )
+}
+
+# ------------------------------------------------------------
+# Stable treatment sequence numbering (Rx_number).
+#
+# BUGFIX: this MUST be computed from the full final_renal_cohort
+# (every qualifying treatment episode, regardless of whether it
+# has eGFR data) and then joined onto eGFR-level data -- never
+# recomputed via dense_rank() on an eGFR-filtered subset, or a
+# treatment with no eGFR measurements will silently shift later
+# treatments' numbering down by one.
+# ------------------------------------------------------------
+
+treatment_sequence <- final_renal_cohort %>%
+  distinct(TreatmentID, PtID, TreatmentDate) %>%
+  arrange(PtID, TreatmentDate, TreatmentID) %>%
+  group_by(PtID) %>%
+  mutate(Rx_number = row_number()) %>%
+  ungroup() %>%
+  select(TreatmentID, PtID, Rx_number)
+
+# ------------------------------------------------------------
+# Link eGFR measurements to final qualifying treatment episodes
+#
+#   - Source eGFR records are first deduplicated at PtID+Date+eGFR.
+#   - A reading may legitimately be linked to more than one
+#     treatment when treatment windows overlap.
+#   - Baseline = -182.6 days through treatment date (inclusive).
+#   - Post     = >0 days through report_max_months_followup.
+# ------------------------------------------------------------
+
+renalFn_source <- if (
+  exists("renalFn.df") && is.data.frame(renalFn.df) && "PtID" %in% names(renalFn.df)
+) {
+  renalFn.df %>%
+    mutate(
+      PtID = sub("-[0-9]+$", "", as.character(PtID)),
+      Date = as.Date(sapply(Date, convertToDate)),
+      eGFR = suppressWarnings(as.numeric(eGFR))
+    ) %>%
+    filter(
+      !is.na(PtID), !is.na(Date), !is.na(eGFR),
+      Date >= reportStart, Date <= reportEnd
+    ) %>%
+    distinct(PtID, Date, eGFR, .keep_all = TRUE)
+} else {
+  warning("renalFn.df missing or PtID column missing")
+  tibble::tibble(PtID = character(), Date = as.Date(character()), eGFR = numeric())
+}
+
+renal_egfr_source <- renalFn_source %>%
+  semi_join(final_renal_cohort %>% distinct(PtID), by = "PtID")
+
+# Do NOT apply a nearest-treatment rule: if a reading falls within the
+# valid window for two treatment episodes it is retained for both, since
+# a post-Rx1 reading can also be the pre-Rx2 baseline reading.
+renalFn_data <- renal_egfr_source %>%
+  inner_join(
+    final_renal_cohort %>% select(TreatmentID, PtID, TreatmentDate),
+    by = "PtID"
+  ) %>%
+  mutate(
+    TreatmentDate = as.Date(TreatmentDate),
+    RxDate        = TreatmentDate,
+    DaysFromRx    = as.numeric(Date - TreatmentDate),
+    MonthsFromRx  = DaysFromRx / 30.44
+  ) %>%
+  filter(
+    !is.na(DaysFromRx),
+    DaysFromRx >= -182.6,
+    DaysFromRx <= report_max_months_followup * 30.44
+  )
+
+renalFn_analysis <- renalFn_data %>%
+  mutate(
+    PtID          = as.character(PtID),
+    TreatmentID   = as.character(TreatmentID),
+    TreatmentDate = as.Date(TreatmentDate),
+    Date          = as.Date(Date)
+  ) %>%
+  left_join(treatment_sequence, by = c("TreatmentID", "PtID")) %>%
+  arrange(PtID, Rx_number, Date)
+
+# ------------------------------------------------------------
+# Treatment-level baseline / post accounting (single canonical
+# definition, used everywhere downstream).
+# ------------------------------------------------------------
+
+paired_rx_status <- renalFn_analysis %>%
+  group_by(TreatmentID, PtID, Rx_number, TreatmentDate) %>%
+  summarise(
+    n_egfr       = n(),
+    n_baseline   = sum(DaysFromRx >= -182.6 & DaysFromRx <= 0, na.rm = TRUE),
+    n_post       = sum(DaysFromRx > 0 & DaysFromRx <= report_max_months_followup * 30.44, na.rm = TRUE),
+    has_baseline = n_baseline > 0,
+    has_post     = n_post > 0,
+    paired       = has_baseline & has_post,
+    .groups = "drop"
+  )
+
+paired_rx_ids <- paired_rx_status %>% filter(paired)
+
+paired_rx <- paired_rx_ids %>%
+  count(Rx_number, name = "N_paired_treatments") %>%
+  arrange(Rx_number)
+
+paired_patient_counts <- paired_rx_ids %>%
+  group_by(Rx_number) %>%
+  summarise(
+    N_patients   = n_distinct(PtID),
+    N_treatments = n_distinct(TreatmentID),
+    .groups = "drop"
+  ) %>%
+  arrange(Rx_number)
+
+baseline_treatment_ids <- renalFn_analysis %>%
+  filter(DaysFromRx >= -182.6, DaysFromRx <= 0) %>%
+  distinct(TreatmentID, PtID)
+
+post_treatment_ids <- renalFn_analysis %>%
+  filter(DaysFromRx > 0, DaysFromRx <= report_max_months_followup * 30.44) %>%
+  distinct(TreatmentID, PtID)
+
+paired_treatment_ids <- paired_rx_ids %>% distinct(TreatmentID, PtID)
+
+# ------------------------------------------------------------
+# SINGLE shared "paired" dataset, used identically by BOTH the
+# paired-mean plot (Figure 2) and the paired-delta plot
+# (Figure 3), so the two figures are guaranteed to be built
+# from exactly the same underlying data.
+#
+# NOTE: renalFn_analysis already contains the individual raw
+# baseline-window measurements (DaysFromRx in [-182.6, 0]) because
+# that window is never excluded upstream. There is deliberately
+# no extra "synthetic averaged baseline row" bound on here --
+# doing so previously double-counted baseline data, since the
+# within-treatment averaging step below already collapses
+# multiple raw baseline measurements for one treatment into a
+# single value, exactly matching the "averaged within patient,
+# then across patients" method described in the figure captions.
+# ------------------------------------------------------------
+
+renalFn_paired <- renalFn_analysis %>%
+  semi_join(paired_rx_ids %>% distinct(TreatmentID), by = "TreatmentID") %>%
+  filter(!is.na(MonthsFromRx), !is.na(eGFR)) %>%
+  mutate(
+    FollowUp = cut(
+      MonthsFromRx,
+      breaks = followup_bins$breaks,
+      labels = followup_bins$labels,
+      include.lowest = TRUE,
+      right = FALSE
+    )
+  ) %>%
+  filter(!is.na(FollowUp))
+
+# Shared baseline selection is applied below to the most recent pre-treatment reading.
+
+# Note if there are multiple qualiftying baseline readings, we just take the most recent rather than averaging
+#---------------------------------------
+# Canonical paired treatment-level data
+#---------------------------------------
+
+# Most recent pre-treatment eGFR for each treatment episode
+baseline_paired <- renalFn_paired %>%
+  filter(
+    !is.na(DaysFromRx),
+    !is.na(eGFR),
+    DaysFromRx >= -182.6,
+    DaysFromRx <= 0
+  ) %>%
+  group_by(TreatmentID) %>%
+  slice_max(
+    order_by = DaysFromRx,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  select(
+    TreatmentID,
+    PtID,
+    Rx_number,
+    TreatmentDate,
+    Baseline = eGFR
+  )
+
+
+
+
+#---------------------------------------
+# IMPORTANT:
+# One row = one treatment episode × follow-up interval
+#
+# Post-treatment eGFR is first averaged within
+# each treatment episode and follow-up interval.
+#
+# Delta is then calculated from THAT treatment's
+# baseline.
+#---------------------------------------
+
+#---------------------------------------
+# Canonical paired treatment-level data
+#---------------------------------------
+
+renal.paired.interval <- renalFn_paired %>%
+  left_join(
+    baseline_paired %>%
+      select(TreatmentID, Baseline),
+    by = "TreatmentID"
+  ) %>%
+  filter(
+    !is.na(Baseline),
+    !is.na(eGFR),
+    !is.na(FollowUp),
+    !is.na(PtID)
+  ) %>%
+  filter(
+    DaysFromRx > 0
+  ) %>%
+  group_by(
+    TreatmentID,
+    PtID,
+    Rx_number,
+    TreatmentDate,
+    FollowUp
+  ) %>%
+  summarise(
+    Baseline = first(Baseline),
+    Post_eGFR = mean(eGFR, na.rm = TRUE),
+    N_measurements = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Delta = Post_eGFR - Baseline
+  )
+
+# ------------------------------------------------------------
+# Debug / QA (all gated behind DEBUG_MODE; writes to stderr via
+# debug_log() only -- nothing here is printed into the report)
+# ------------------------------------------------------------
+
+if (isTRUE(DEBUG_MODE)) {
+
+  dup_check <- renalFn_source %>%
+    summarise(
+      Rows = n(),
+      Unique_measurements = n_distinct(PtID, Date, eGFR),
+      Duplicated_measurements = Rows - Unique_measurements
+    )
+
+  debug_log(paste0(
+    "SOURCE eGFR CHECK: rows = ", dup_check$Rows,
+    "; unique measurements = ", dup_check$Unique_measurements,
+    "; duplicated rows removed = ", dup_check$Duplicated_measurements
+  ))
+
+  linkage_check <- renalFn_analysis %>%
+    summarise(
+      Treatment_reading_rows = n(),
+      Unique_source_measurements = n_distinct(PtID, Date, eGFR),
+      Treatment_episodes_with_eGFR = n_distinct(TreatmentID)
+    )
+
+  debug_log(paste0(
+    "TREATMENT eGFR LINKAGE: ", linkage_check$Treatment_reading_rows,
+    " treatment-reading rows from ", linkage_check$Unique_source_measurements,
+    " unique source measurements across ", linkage_check$Treatment_episodes_with_eGFR,
+    " treatment episodes."
+  ))
+
+  debug_log("==========================================")
+  debug_log("RENAL TREATMENT-LEVEL ACCOUNTING")
+  debug_log("==========================================")
+  debug_log("Treatment episodes with any eGFR:", n_distinct(renalFn_analysis$TreatmentID))
+  debug_log("Treatment episodes with baseline eGFR:", n_distinct(baseline_treatment_ids$TreatmentID))
+  debug_log("Treatment episodes with post-treatment eGFR within configured window:", n_distinct(post_treatment_ids$TreatmentID))
+  debug_log("Treatment episodes with BOTH baseline and post-treatment eGFR:", n_distinct(paired_treatment_ids$TreatmentID))
+  debug_log("Paired treatment counts by Rx number:")
+  debug_log(paired_rx)
+  debug_log("Paired patient counts by Rx number:")
+  debug_log(paired_patient_counts)
+
+  multi_rx_ids <- treatment_sequence %>%
+    count(PtID, name = "n_treatments") %>%
+    filter(n_treatments > 1) %>%
+    select(PtID)
+
+  multi_rx_status <- paired_rx_status %>%
+    semi_join(multi_rx_ids, by = "PtID") %>%
+    arrange(PtID, Rx_number)
+
+  debug_log("Treatment-level baseline/post status for multi-treatment patients:")
+  debug_log(multi_rx_status)
+
+  debug_log("==========================================")
+}
+
+fmt_modality <- function(modality, df = NULL) {
+  if (!identical(modality, "All")) {
+    return(modality)
+  }
+
+  if (!is.data.frame(df) || !"RxModalities" %in% names(df)) {
+    return("All")
+  }
+
+  mods <- unique(unlist(strsplit(as.character(df$RxModalities), split = ",|;|\\+|\\s+")))
+  mods <- trimws(mods)
+  mods <- mods[mods != "" & !is.na(mods)]
+
+  if (length(mods) == 0) {
+    "All"
+  } else {
+    paste(sort(unique(mods)), collapse = ", ")
+  }
+}
+
+fmt_param <- function(x) {
+  x <- setdiff(as.character(x), "All")
+  if (length(x) == 0) "All" else paste(x, collapse = ", ")
+}
+```
+
+## Report Parameters
+
+| Parameter | Value |
+|:----------|:------|
+| **Report generated** | `r format(Sys.time(), "%a %d %B %Y %H:%M")` |
+| **Report period** | `r format(reportStart, "%d %B %Y")` – `r format(reportEnd, "%d %B %Y")` |
+| **Organ(s)** | `r if (identical(report_organs, "All")) "All" else paste(report_organs, collapse = ", ")` |
+| **Diagnosis type** | `r fmt_param(report_diagnosis_type)` |
+| **Subtype(s)** | `r fmt_param(report_subtypes)` |
+| **Tumour Size Range** | `r fmt_param(paste0(report_min_tumour_size, "-", report_max_tumour_size," mm"))` |
+| **Gender(s)** | `r paste(report_genders, collapse = ", ")` |
+| **Modality** | `r fmt_modality(report_modality, patient_data)` |
+| **Minimum follow-up** | `r report_min_months_followup` months |
+| **Maximum follow-up** | `r report_max_months_followup` months |
+| **AKI Bin (0..2wk) Included** | `r if(report_include_aki_bin) "Yes" else "No"` |
+| **Pt IDs anonymised** | `r if(reportAnonymised) "Yes" else "No"` |
+| **Individual Pt. Plots** | `r if(reportIndividualPtPlots) "Yes" else "No"` |
+
+---
+
+```{r generate-all-plots, echo=FALSE, fig.height=4.8}
+progress <- shiny::Progress$new()
+progress$set(value = 0.2, message = "Setting things up...")
+```
+
+## Outcome Summary
+```{r overview-table, echo=FALSE, results='asis'}
+
+progress$set(value = 0.3, message = "Generating renal function report summary ...")
+
+tumour_summary <- if (nrow(lesion_data) > 0 && "TumourSize" %in% names(lesion_data)) {
+  lesion_data |>
+    summarise(
+      n = sum(!is.na(TumourSize)),
+      median = median(TumourSize, na.rm = TRUE),
+      sd = sd(TumourSize, na.rm = TRUE),
+      mean = mean(TumourSize, na.rm = TRUE)
+    )
+} else {
+  tibble::tibble(n = 0, median = NA_real_, sd = NA_real_, mean = NA_real_)
+}
+
+# ------------------------------------------------------------------
+# Cohort funnel (Table 1) -- every stage is a strict subset of the
+# previous stage, guaranteeing monotonically non-increasing counts.
+# ------------------------------------------------------------------
+
+n_egfr_raw            <- n_distinct(renal_egfr_ids$PtID)          # truly unfiltered EDC universe
+n_egfr_matching_tx     <- n_distinct(raw_filtered$PtID)            # ...also has >=1 matching treatment episode
+n_after_date           <- n_distinct(date_filtered$PtID)
+n_after_organ          <- n_distinct(organ_filtered$PtID)
+n_after_diagnosis      <- n_distinct(diagnosis_filtered$PtID)
+n_after_modality       <- n_distinct(modality_filtered$PtID)
+n_after_tumour_size    <- n_distinct(tumour_filtered$PtID)
+
+# ------------------------------------------------------------------
+# Treatment-count breakdown -- counted from the FILTERED final
+# cohort, not raw treatment_data, so out-of-scope treatments (e.g.
+# a different organ/modality excluded by the report filters) don't
+# inflate a patient's apparent treatment count.
+# ------------------------------------------------------------------
+
+final_treatment_counts <- final_renal_cohort %>%
+  group_by(PtID) %>%
+  summarise(n_treatments = n_distinct(TreatmentID), .groups = "drop")
+
+n_single_treatment      <- final_treatment_counts %>% filter(n_treatments == 1) %>% nrow()
+n_two_treatments        <- final_treatment_counts %>% filter(n_treatments == 2) %>% nrow()
+n_three_plus_treatments <- final_treatment_counts %>% filter(n_treatments >= 3) %>% nrow()
+
+# ------------------------------------------------------------------
+# Treatment episodes with no pre-treatment eGFR -- derived from the
+# single canonical paired_rx_status object (has_baseline), not a
+# separately recomputed check.
+# ------------------------------------------------------------------
+
+renal_no_pre <- paired_rx_status %>%
+  filter(!has_baseline) %>%
+  transmute(
+    `Patient ID`      = PtID,
+    `Treatment ID`    = TreatmentID,
+    `Treatment number` = Rx_number
+  ) %>%
+  arrange(`Patient ID`, `Treatment number`)
+
+if (nrow(renal_no_pre) > 0) {
+  print(
+    knitr::kable(
+      renal_no_pre,
+      caption = "Treatment episodes with no pre-treatment eGFR",
+      align = "lll"
+    )
+  )
+}
+
+# ------------------------------------------------------------------
+# Treatment-episode pairing accounting (Table 1)
+# ------------------------------------------------------------------
+
+renal_treatment_status <- paired_rx_status
+
+n_renal_treatments_egfr <- nrow(renal_treatment_status)
+n_renal_any_baseline    <- renal_treatment_status %>% filter(has_baseline) %>% nrow()
+n_renal_baseline_post   <- renal_treatment_status %>% filter(has_baseline, has_post) %>% nrow()
+n_renal_baseline_only   <- renal_treatment_status %>% filter(has_baseline, !has_post) %>% nrow()
+n_renal_post_only       <- renal_treatment_status %>% filter(!has_baseline, has_post) %>% nrow()
+n_renal_neither         <- renal_treatment_status %>% filter(!has_baseline, !has_post) %>% nrow()
+
+table1 <- tibble::tibble(
+  Metric = c(
+    "No. Patients with eGFR measurement(s) in EDC (unfiltered)",
+    "...with matching cancer treatment data",
+    "...after report-period filter",
+    "...after organ filter",
+    "...after diagnosis filter",
+    "...after modality filter",
+    "...after tumour size filter",
+    "<b>Patients in final report cohort</b>",
+    "...with single treatment",
+    "...with two treatments",
+    "...with three or more treatments",
+
+    "<b>Treatment episodes in final report cohort</b>",
+    "Treatment episodes with \u22651 eGFR measurement",
+    "...with at least baseline eGFR",
+    "...with baseline AND post-treatment eGFR",
+    "...with baseline eGFR only",
+    "...with post-treatment eGFR only",
+    "...with neither baseline nor post-treatment eGFR",
+
+    "<b>Tumours treated in final report cohort</b>",
+    "Number of tumours treated",
+    "Median tumour size (mm)",
+    "SD tumour size (mm)"
+  ),
+
+  Value = c(
+    format(n_egfr_raw, big.mark = ","),
+    format(n_egfr_matching_tx, big.mark = ","),
+    format(n_after_date, big.mark = ","),
+    format(n_after_organ, big.mark = ","),
+    format(n_after_diagnosis, big.mark = ","),
+    format(n_after_modality, big.mark = ","),
+    format(n_after_tumour_size, big.mark = ","),
+    "",
+    format(n_single_treatment, big.mark = ","),
+    format(n_two_treatments, big.mark = ","),
+    format(n_three_plus_treatments, big.mark = ","),
+
+    "",
+    format(n_renal_treatments_egfr, big.mark = ","),
+    format(n_renal_any_baseline, big.mark = ","),
+    format(n_renal_baseline_post, big.mark = ","),
+    format(n_renal_baseline_only, big.mark = ","),
+    format(n_renal_post_only, big.mark = ","),
+    format(n_renal_neither, big.mark = ","),
+
+    "",
+    format(n_distinct(lesion_data$TreatmentID), big.mark = ","),
+    format(tumour_summary$median, digits = 1),
+    format(tumour_summary$sd, digits = 1)
+  )
+)
+
+# ------------------------------------------------------------------
+# Renal function summary metrics
+# ------------------------------------------------------------------
+
+baseline_ids <- renalFn_analysis %>%
+  filter(DaysFromRx <= 0, DaysFromRx >= -182.6, !is.na(eGFR)) %>%
+  distinct(PtID)
+
+post_ids <- renalFn_analysis %>%
+  filter(DaysFromRx > 0, !is.na(eGFR)) %>%
+  distinct(PtID)
+
+n_final_renal <- n_distinct(renalFn_analysis$PtID)
+
+N_patients_baseline <- n_distinct(baseline_ids$PtID)
+
+N_patients_multiple_egfr <- renalFn_analysis %>%
+  filter(!is.na(eGFR)) %>%
+  distinct(PtID, Date, eGFR) %>%
+  count(PtID, name = "n_egfr") %>%
+  filter(n_egfr > 1) %>%
+  nrow()
+
+N_patients_valid_delta <- length(intersect(baseline_ids$PtID, post_ids$PtID))
+
+n_valid_delta_rx1 <- paired_patient_counts %>% filter(Rx_number == 1) %>% pull(N_patients)
+n_valid_delta_rx2 <- paired_patient_counts %>% filter(Rx_number == 2) %>% pull(N_patients)
+n_valid_delta_rx3 <- paired_patient_counts %>% filter(Rx_number >= 3) %>% summarise(x = sum(N_patients)) %>% pull(x)
+
+n_valid_delta_rx1 <- ifelse(length(n_valid_delta_rx1), n_valid_delta_rx1, 0)
+n_valid_delta_rx2 <- ifelse(length(n_valid_delta_rx2), n_valid_delta_rx2, 0)
+n_valid_delta_rx3 <- ifelse(length(n_valid_delta_rx3), n_valid_delta_rx3, 0)
+
+N_patients_with_egfr <- renalFn_analysis %>%
+  filter(!is.na(eGFR)) %>%
+  distinct(PtID) %>%
+  nrow()
+
+renal_analysis_measurements <- renalFn_analysis %>%
+  filter(!is.na(eGFR), !is.na(MonthsFromRx)) %>%
+  dplyr::mutate(
+    FollowUp = cut(
+      MonthsFromRx,
+      breaks = followup_bins$breaks,
+      labels = followup_bins$labels,
+      include.lowest = TRUE,
+      right = FALSE
+    )
+  ) %>%
+  filter(!is.na(FollowUp))
+
+n_egfr_included_analysis <- nrow(renal_analysis_measurements)
+
+# ------------------------------------------------------------------
+# Baseline / delta summary figures (mean baseline, mean delta at
+# fixed windows), computed on the shared paired dataset.
+# ------------------------------------------------------------------
+
+egfr_window_delta <- renalFn_paired %>%
+  left_join(baseline_paired, by = "TreatmentID") %>%
+  filter(!is.na(eGFR), !is.na(Baseline), !is.na(DaysFromRx)) %>%
+  mutate(Delta = eGFR - Baseline)
+
+mean_baseline_egfr <- mean(baseline_paired$Baseline, na.rm = TRUE)
+
+mean_delta_0_2wk <- egfr_window_delta %>%
+  filter(DaysFromRx > 0, DaysFromRx <= 14) %>%
+  group_by(TreatmentID) %>%
+  summarise(Delta = mean(Delta, na.rm = TRUE), .groups = "drop") %>%
+  summarise(x = mean(Delta, na.rm = TRUE)) %>%
+  pull(x)
+
+mean_delta_6_12m <- egfr_window_delta %>%
+  filter(DaysFromRx >= 6 * 30.44, DaysFromRx <= 12 * 30.44) %>%
+  group_by(TreatmentID) %>%
+  summarise(Delta = mean(Delta, na.rm = TRUE), .groups = "drop") %>%
+  summarise(x = mean(Delta, na.rm = TRUE)) %>%
+  pull(x)
+
+mean_baseline_egfr <- ifelse(is.finite(mean_baseline_egfr), mean_baseline_egfr, NA_real_)
+mean_delta_0_2wk   <- ifelse(is.finite(mean_delta_0_2wk), mean_delta_0_2wk, NA_real_)
+mean_delta_6_12m   <- ifelse(is.finite(mean_delta_6_12m), mean_delta_6_12m, NA_real_)
+
+n_egfr_available <- renalFn_source %>%
+  filter(PtID %in% final_patient_ids$PtID) %>%
+  nrow()
+
+n_egfr_after_filtering <- renalFn_data %>%
+  distinct(PtID, Date, eGFR) %>%
+  nrow()
+
+table2 <- tibble::tibble(
+  Metric = c(
+    "<b>Renal function cohort</b>",
+    "Unique patients included in final renal analysis (\u22651 valid eGFR within follow-up window)",
+    "...with baseline eGFR before ablation",
+    "...with multiple eGFR measurements",
+    "...with paired eGFR on any treatment",
+    "...with paired eGFR on 1st treatment",
+    "...with paired eGFR on 2nd treatment",
+    "...with paired eGFR on 3rd+ treatment",
+    "",
+    "<b>Renal function summary</b>",
+    "Mean baseline eGFR",
+    "Mean \u0394eGFR 0\u20132 weeks",
+    "Mean \u0394eGFR 6\u201312 months",
+    "",
+    "<b>Total Number of eGFR measurements</b>",
+    "...available within report period (final cohort patients)",
+    "...available after renal cohort filtering",
+    "...treatment-associated included in analysis"
+  ),
+  Value = c(
+    "",
+    format(n_final_renal, big.mark = ","),
+    format(N_patients_baseline, big.mark = ","),
+    format(N_patients_multiple_egfr, big.mark = ","),
+    format(N_patients_valid_delta, big.mark = ","),
+    format(n_valid_delta_rx1, big.mark = ","),
+    format(n_valid_delta_rx2, big.mark = ","),
+    format(n_valid_delta_rx3, big.mark = ","),
+    "",
+    "",
+    format(round(mean_baseline_egfr, 1), nsmall = 1),
+    format(round(mean_delta_0_2wk, 1), nsmall = 1),
+    format(round(mean_delta_6_12m, 1), nsmall = 1),
+    "",
+    "",
+    format(n_egfr_available, big.mark = ","),
+    format(n_egfr_after_filtering, big.mark = ","),
+    format(nrow(renal_analysis_measurements), big.mark = ",")
+  )
+)
+
+table1_html <- kable(table1, format = "html", escape = FALSE, caption = "Patient Cohort") |>
+  kableExtra::kable_styling(full_width = TRUE, bootstrap_options = "condensed") |>
+  as.character()
+
+table2_html <- kable(table2, format = "html", escape = FALSE, caption = "Renal Function Analysis") |>
+  kableExtra::kable_styling(full_width = TRUE, bootstrap_options = "condensed") |>
+  as.character()
+
+cat(
+  '<div style="display:flex; gap:25px; align-items:flex-start;">',
+  '<div style="flex:1; min-width:0;">', table1_html, '</div>',
+  '<div style="flex:1; min-width:0;">', table2_html, '</div>',
+  '</div>'
+)
+```
+
+```{r}
+renalFn_display <- renalFn_data
+if (isTRUE(reportAnonymised)) {
+  renalFn_display$PtID <- anonymise_ptid(renalFn_display$PtID)
+}
+```
+
+```{r renal-summary-plot, fig.width=10, fig.height=5}
+# =============================================================
+# FIGURE 1: mean of ALL recorded eGFR (paired or not).
+# Uses renalFn_analysis directly -- deliberately NOT restricted
+# to paired_rx_ids. (Previously this plot was accidentally built
+# from the paired-only dataset due to a variable name collision;
+# fixed by giving the "all" and "paired" summaries distinct
+# names -- renal.summary.all vs renal.summary.paired.)
+# =============================================================
+
+patient.count <- renalFn_analysis %>%
+  filter(!is.na(MonthsFromRx), !is.na(eGFR)) %>%
+  mutate(
+    FollowUp = cut(
+      MonthsFromRx,
+      breaks = followup_bins$breaks,
+      labels = followup_bins$labels,
+      include.lowest = TRUE,
+      right = FALSE
+    )
+  ) %>%
+  filter(!is.na(FollowUp)) %>%
+  group_by(FollowUp) %>%
+  summarise(N_patients = n_distinct(PtID), .groups = "drop")
+
+reading.count <- renalFn_analysis %>%
+  filter(!is.na(MonthsFromRx), !is.na(eGFR)) %>%
+  mutate(
+    FollowUp = cut(
+      MonthsFromRx,
+      breaks = followup_bins$breaks,
+      labels = followup_bins$labels,
+      include.lowest = TRUE,
+      right = FALSE
+    )
+  ) %>%
+  filter(!is.na(FollowUp)) %>%
+  group_by(FollowUp) %>%
+  summarise(N_measurements = n_distinct(PtID, Date, eGFR), .groups = "drop")
+
+renal.summary.all <- renalFn_analysis %>%
+  filter(!is.na(MonthsFromRx), !is.na(eGFR)) %>%
+  mutate(
+    FollowUp = cut(
+      MonthsFromRx,
+      breaks = followup_bins$breaks,
+      labels = followup_bins$labels,
+      include.lowest = TRUE,
+      right = FALSE
+    )
+  ) %>%
+  filter(!is.na(FollowUp)) %>%
+  group_by(TreatmentID, FollowUp) %>%
+  summarise(eGFR = mean(eGFR, na.rm = TRUE), .groups = "drop") %>%
+  group_by(FollowUp) %>%
+  summarise(
+    Mean = mean(eGFR, na.rm = TRUE),
+    Median = median(eGFR, na.rm = TRUE),
+    SD = sd(eGFR, na.rm = TRUE),
+    N_treatments = n(),
+    SE = SD / sqrt(N_treatments),
+    Lower = Mean - 1.96 * SE,
+    Upper = Mean + 1.96 * SE,
+    .groups = "drop"
+  ) %>%
+  left_join(patient.count, by = "FollowUp") %>%
+  left_join(reading.count, by = "FollowUp") %>%
+  mutate(FollowUp = factor(FollowUp, levels = followup_bins$labels))
+
+baseline_mean_all <- renal.summary.all %>%
+  filter(FollowUp == "Baseline") %>%
+  pull(Mean)
+
+if (length(baseline_mean_all) == 0) baseline_mean_all <- NA_real_
+
+ggplot(renal.summary.all, aes(FollowUp, Mean, group = 1)) +
+  geom_hline(yintercept = baseline_mean_all, colour = "red", linetype = 2) +
+  geom_ribbon(aes(ymin = Lower, ymax = Upper), fill = "#4C9BE8", alpha = .2) +
+  geom_line(colour = "#005BBB", linewidth = 1.2) +
+  geom_point(aes(size = N_treatments), colour = "#005BBB") +
+  geom_text_repel(
+    aes(label = paste0("N=", N_treatments, " episodes\n(n=", N_measurements, " eGFRs)")),
+    size = 3.8, fontface = "bold",
+    box.padding = .5, point.padding = .4,
+    min.segment.length = 0, seed = 123
+  ) +
+  scale_size(range = c(3, 10), name = "Treatments") +
+  labs(x = "Follow-up interval", y = "Mean eGFR (All)") +
+  coord_cartesian(ylim = c(20, 100)) +
+  theme_bw(base_size = 14) +
+  theme(
+    legend.position = "right",
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(face = "bold")
+  )
+```
+**Figure 1. Mean of all recorded estimated glomerular filtration rate (eGFR) measurements over follow-up.**
+For all pre-/post-treatment measurements paired or not, mean eGFR is shown for each follow-up interval among patients included in the renal function analysis. For patients with multiple measurements within an interval, measurements were first averaged within patient and then across patients. Points are scaled according to the number of patients contributing data to each interval, with the corresponding number shown alongside each point. Shaded areas represent 95% confidence intervals for the mean. The dashed horizontal line indicates baseline.
+
+
+```{r renal-paired-summary-plot, fig.width=10, fig.height=5}
+# =============================================================
+# FIGURE 2: mean PAIRED eGFR
+#
+# Uses the SAME renal.paired.interval dataset as Figure 3.
+# This guarantees Figure 2 and Figure 3 use exactly the same
+# treatment episodes, baseline values and follow-up measurements.
+# =============================================================
+
+# -------------------------------------------------------------
+# Paired baseline mean
+# -------------------------------------------------------------
+
+baseline_mean_paired <- mean(
+  renal.paired.interval$Baseline,
+  na.rm = TRUE
+)
+
+if (!is.finite(baseline_mean_paired)) {
+  baseline_mean_paired <- NA_real_
+}
+
+# -------------------------------------------------------------
+# Paired eGFR summary
+# -------------------------------------------------------------
+
+renal.summary.paired <- renal.paired.interval %>%
+  filter(
+    !is.na(Baseline),
+    !is.na(Post_eGFR),
+    !is.na(FollowUp)
+  ) %>%
+  group_by(FollowUp) %>%
+  summarise(
+    Mean_Baseline = mean(Baseline, na.rm = TRUE),
+    Mean = mean(Post_eGFR, na.rm = TRUE),
+    Mean_Delta = mean(Delta, na.rm = TRUE),
+
+    N_treatments = n(),
+    N_patients = n_distinct(PtID),
+    N_measurements = sum(N_measurements),
+
+    SD = sd(Post_eGFR, na.rm = TRUE),
+    SE = SD / sqrt(N_treatments),
+
+    Lower = Mean - 1.96 * SE,
+    Upper = Mean + 1.96 * SE,
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    FollowUp = factor(
+      FollowUp,
+      levels = followup_bins$labels
+    )
+  )
+
+# -------------------------------------------------------------
+# Figure 2
+# -------------------------------------------------------------
+
+ggplot(
+  renal.summary.paired,
+  aes(FollowUp, Mean, group = 1)
+) +
+  geom_hline(
+    yintercept = baseline_mean_paired,
+    colour = "red",
+    linetype = 2
+  ) +
+  geom_ribbon(
+    aes(ymin = Lower, ymax = Upper),
+    fill = "#4C9BE8",
+    alpha = .2
+  ) +
+  geom_line(
+    colour = "#005BBB",
+    linewidth = 1.2
+  ) +
+  geom_point(
+    aes(size = N_patients),
+    colour = "#005BBB"
+  ) +
+  geom_text_repel(
+    aes(label = paste0(
+      "N=", N_treatments, " episodes\n",
+      "(n=", N_measurements, " eGFRs)"
+    )),
+    size = 3.8,
+    fontface = "bold",
+    box.padding = .5,
+    point.padding = .4,
+    min.segment.length = 0,
+    seed = 123
+  ) +
+  scale_size(
+    range = c(3, 10),
+    name = "Rx episodes"
+  ) +
+  scale_x_discrete(drop = FALSE) +
+  labs(
+    x = "Follow-up interval",
+    y = "Mean eGFR (Paired)"
+  ) +
+  coord_cartesian(ylim = c(20, 100)) +
+  theme_bw(base_size = 14) +
+  theme(
+    legend.position = "right",
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(size = 12)
+  )
+```
+
+**Figure 2. Mean paired estimated glomerular filtration rate (eGFR) measurements over follow-up.**
+For patients with pre/post measurements only, mean eGFR is shown for each follow-up interval among patients included in the renal function analysis. For patients with multiple measurements within an interval, measurements were first averaged within patient and then across patients. Points are scaled according to the number of patients contributing data to each interval, with the corresponding number shown alongside each point. Shaded areas represent 95% confidence intervals for the mean. The dashed horizontal line indicates baseline.
+
+
+```{r egfr-delta-plot, fig.width=10, fig.height=5}
+# =============================================================
+# FIGURE 3: paired delta eGFR. Uses the SAME renalFn_paired +
+# baseline_paired objects as Figure 2 above (both computed once
+# in the setup chunk) -- guarantees Figures 2 and 3 are built
+# from exactly the same treatment episodes and baseline values.
+# =============================================================
+
+# =============================================================
+# FIGURE 3: paired delta eGFR
+# =============================================================
+
+# =============================================================
+# FIGURE 3: paired delta eGFR
+# =============================================================
+
+renal.delta.summary.paired <- renal.paired.interval %>%
+  group_by(FollowUp) %>%
+  summarise(
+    Mean = mean(Delta, na.rm = TRUE),
+    Median = median(Delta, na.rm = TRUE),
+    SD = sd(Delta, na.rm = TRUE),
+    N_treatments = n(),
+    SE = SD / sqrt(N_treatments),
+    Lower = Mean - 1.96 * SE,
+    Upper = Mean + 1.96 * SE,
+    N_patients = n_distinct(PtID),
+    N_measurements = sum(N_measurements),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    FollowUp = factor(
+      FollowUp,
+      levels = followup_bins$labels
+    )
+  )
+
+# -------------------------------------------------------------
+# QA: Figure 2 and Figure 3 must satisfy:
+#
+# mean(Delta) =
+# mean(Post_eGFR) - mean(Baseline)
+#
+# within each follow-up interval.
+# -------------------------------------------------------------
+
+check_alignment <- renal.paired.interval %>%
+  group_by(FollowUp) %>%
+  summarise(
+    N_treatments = n(),
+    Mean_Baseline = mean(Baseline, na.rm = TRUE),
+    Mean_Post = mean(Post_eGFR, na.rm = TRUE),
+    Mean_Delta = mean(Delta, na.rm = TRUE),
+    Post_minus_Baseline = Mean_Post - Mean_Baseline,
+    Difference = Mean_Delta - Post_minus_Baseline,
+    .groups = "drop"
+  )
+
+if (isTRUE(DEBUG_MODE)) {
+  debug_log("FIGURE 2 / FIGURE 3 ALIGNMENT:")
+  debug_log(check_alignment)
+}
+
+
+
+ggplot(renal.delta.summary.paired, aes(FollowUp, Mean, group = 1)) +
+  geom_hline(yintercept = 0, colour = "red", linetype = 2) +
+  geom_ribbon(aes(ymin = Lower, ymax = Upper), fill = "#4C9BE8", alpha = .2) +
+  geom_line(colour = "#005BBB", linewidth = 1.2) +
+  geom_point(aes(size = N_patients), colour = "#005BBB") +
+  geom_text_repel(
+    aes(label = paste0(
+      "N=", N_treatments, " episodes\n",
+      "(n=", N_measurements, " eGFRs)"
+    )),
+    size = 3.8, fontface = "bold",
+    box.padding = .5, point.padding = .4,
+    min.segment.length = 0, seed = 123
+  ) +
+  scale_size(range = c(3, 10), name = "Rx episodes") +
+  scale_x_discrete(drop = FALSE) +
+  labs(x = "Follow-up interval", y = "\u0394 eGFR from baseline") +
+  theme_bw(base_size = 14) +
+  theme(
+    legend.position = "right",
+    panel.grid.minor = element_blank(),
+    axis.title = element_text(face = "bold"),
+    axis.text = element_text(size = 12)
+  )
+```
+
+**Figure 3. Mean change in estimated glomerular filtration rate (\u0394 eGFR) measurement from baseline over follow-up.** For patients with pre/post measurements only, baseline eGFR was defined as the most recent available eGFR measurement obtained within 6 months before or on each treatment. \u0394 eGFR represents the difference between eGFR at each follow-up interval and the patient-specific baseline eGFR. Measurements were first averaged within patient and follow-up interval and then across patients. Points are scaled according to the number of patients contributing to each interval; Labels show the number of patients contributing \u0394eGFR data to each interval mean (N) followed in parentheses by the number of individual eGFR measurements contributing to that mean. Shaded areas represent 95% confidence intervals. The dashed horizontal line indicates no change from baseline.
+
+```{r renal-patient-plots, results='asis', fig.width=12, fig.height=10}
+
+if (isTRUE(reportIndividualPtPlots))
+{
+  cat("## Individual patient plots for follow-up eGFR\n\n")
+
+  plots <- lapply(unique(renalFn_display$TreatmentID), function(pt) {
+
+    df <- renalFn_display %>%
+      filter(TreatmentID == pt) %>%
+      arrange(DaysFromRx)
+
+    y_range <- range(df$eGFR, na.rm = TRUE)
+
+    if (length(unique(df$eGFR)) == 1) {
+      y_limits <- c(y_range[1] - 5, y_range[1] + 5)
+    } else {
+      padding <- max(5, diff(y_range) * 0.15)
+      y_limits <- c(y_range[1] - padding, y_range[2] + padding)
+    }
+
+    ggplot(df, aes(DaysFromRx, eGFR)) +
+      geom_vline(xintercept = 0, colour = "red", linetype = 2) +
+      geom_line(linewidth = 0.5) +
+      geom_point(size = 1.5) +
+      scale_y_continuous(
+        limits = y_limits,
+        breaks = scales::pretty_breaks(n = 5),
+        labels = scales::label_number(accuracy = 1)
+      ) +
+      labs(title = paste("Treatment ID:", pt), x = "Days", y = "eGFR") +
+      theme_bw(base_size = 10) +
+      theme(
+        plot.title = element_text(size = 11, face = "bold"),
+        axis.title = element_text(size = 9, face = "bold"),
+        axis.text = element_text(size = 8)
+      )
+  })
+
+  page_size <- 12
+
+  for (i in seq(1, length(plots), by = page_size)) {
+
+    page_plots <- plots[i:min(i + page_size - 1, length(plots))]
+    n_spacers <- page_size - length(page_plots)
+
+    if (n_spacers > 0) {
+      page_plots <- c(page_plots, rep(list(patchwork::plot_spacer()), n_spacers))
+    }
+
+    print(wrap_plots(page_plots, ncol = 3))
+  }
+}
+```
+`r if (isTRUE(reportIndividualPtPlots)) paste0(
+"**Figure 4. Individual patient eGFR trajectories.** ",
+"Each panel shows longitudinal eGFR measurements for an individual patient included in the renal function report. ",
+"The horizontal axis represents days relative to treatment, with day 0 indicating the date of treatment. ",
+"Points represent individual eGFR measurements and lines connect measurements chronologically. ",
+"The dashed vertical line indicates the treatment date. ",
+"Patient identifiers are anonymised where anonymisation has been selected for the report."
+) else ""`
+
+
+
+
+
+## Credits
+
+```{r credits-table}
+if ("1-2 y" %in% followup_bins$labels) {
+
+  # ------------------------------------------------------------
+  # Individual 1–2 year post-treatment measurements
+  # ------------------------------------------------------------
+
+  paired.individual.measurements <- renalFn_paired %>%
+    left_join(
+      baseline_paired %>%
+        select(TreatmentID, Baseline),
+      by = "TreatmentID"
+    ) %>%
+    filter(
+      FollowUp == "1-2 y",
+      DaysFromRx > 0,
+      !is.na(Baseline),
+      !is.na(eGFR)
+    ) %>%
+    select(
+      PtID,
+      TreatmentID,
+      TreatmentDate,
+      Date,
+      eGFR,
+      Baseline
+    ) %>%
+    mutate(
+      Delta = eGFR - Baseline,
+      Days_between = as.numeric(Date - TreatmentDate)
+    ) %>%
+    arrange(
+      PtID,
+      TreatmentID,
+      Date
+    )
+
+  # ------------------------------------------------------------
+  # IMPORTANT:
+  # Collapse to ONE row per treatment episode before calculating
+  # the overall paired mean.
+  #
+  # This is the same treatment-level aggregation used by Figures
+  # 2 and 3:
+  #
+  #   1. mean post-treatment eGFR within TreatmentID
+  #   2. calculate TreatmentID-specific Delta
+  #   3. mean those TreatmentID-specific Deltas
+  # ------------------------------------------------------------
+
+  paired.summary.1to2 <- paired.individual.measurements %>%
+    group_by(
+      TreatmentID,
+      PtID,
+      TreatmentDate
+    ) %>%
+    summarise(
+      Pre = first(Baseline),
+      Post = mean(eGFR, na.rm = TRUE),
+      Delta = Post - Pre,
+      .groups = "drop"
+    )
+
+  # These are now directly comparable with the treatment-level
+  # statistics used in Figures 2 and 3.
+
+  mean.pre.1to2 <- mean(
+    paired.summary.1to2$Pre,
+    na.rm = TRUE
+  )
+
+  mean.post.1to2 <- mean(
+    paired.summary.1to2$Post,
+    na.rm = TRUE
+  )
+
+  mean.delta.1to2 <- mean(
+    paired.summary.1to2$Delta,
+    na.rm = TRUE
+  )
+
+  # ------------------------------------------------------------
+  # Display the individual measurements
+  # ------------------------------------------------------------
+
+  paired.individual.measurements.display <-
+    paired.individual.measurements %>%
+    select(
+      -PtID
+    ) %>%
+    rename(
+      `Treatment episode` = TreatmentID,
+      `Treatment date` = TreatmentDate,
+      `eGFR measurement date` = Date,
+      `Post-treatment eGFR` = eGFR,
+      `Pre-treatment baseline eGFR` = Baseline,
+      `Change from baseline` = Delta,
+      `Days after treatment` = Days_between
+    ) %>%
+    mutate(
+      `Post-treatment eGFR` =
+        round(`Post-treatment eGFR`, 1),
+      `Pre-treatment baseline eGFR` =
+        round(`Pre-treatment baseline eGFR`, 1),
+      `Change from baseline` =
+        round(`Change from baseline`, 1)
+    )
+
+  # ------------------------------------------------------------
+  # Append the TRUE treatment-level paired mean
+  # ------------------------------------------------------------
+
+  paired.individual.measurements.display <-
+    paired.individual.measurements.display %>%
+    bind_rows(
+      tibble(
+        `Treatment episode` = "1–2 YEAR PAIRED MEAN",
+        `Treatment date` = as.Date(NA),
+        `eGFR measurement date` = as.Date(NA),
+        `Post-treatment eGFR` = mean.post.1to2,
+        `Pre-treatment baseline eGFR` = mean.pre.1to2,
+        `Change from baseline` = mean.delta.1to2,
+        `Days after treatment` = NA_real_
+      )
+    )
+
+  knitr::kable(
+    paired.individual.measurements.display,
+    digits = 1,
+    caption = paste(
+      "Paired pre- and post-treatment eGFR measurements",
+      "and treatment-level mean change at 1–2 years"
+    ),
+    row.names = FALSE
+  )
+
+} else {
+
+  cat(
+    "The 1–2 year paired eGFR table is not displayed because the ",
+    "configured maximum follow-up is ",
+    report_max_months_followup,
+    " months.\n"
+  )
+}
+
+```
+
+<br>
+Report Report Developer: Dr. Paul Lyon<br>
+TARGET-UK Lead: Dr. Paul Lyon, FRCR

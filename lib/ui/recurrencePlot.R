@@ -83,11 +83,13 @@ recurrencePlotTab <- function()
           "recurrenceTumourSizeRange",
           "Tumour Size (mm)",
           min = 0, max = 100, value = c(0, 100), step = 1, ticks = TRUE
-        )
+        ),
+        numericInput("dischargeMonths", "Min. Imaging F/U (months)", value = 12, min = 3, max = 60, step = 3)
       )
     ),
     fluidRow(
-      box(width = 12, plotOutput("plotRecurrenceCurve"))
+      box(width = 12, plotOutput("plotRecurrenceCurve")),
+      box(width = 12, plotly::plotlyOutput("plotImagingFollowupHeatmap", height = "auto"))
     ),
     detectHeightJS("recurrenceplot", "plotRecurrenceCurve")
   )
@@ -245,4 +247,30 @@ recurrencePlotServer <- function(input, output, session, api, plots)
     plots$activePlot <- p
     plots$activePlot
   }, height = height)
+  
+
+  
+  finalImagingFollowupHeatmapInput <- reactive({
+    makeImagingFollowupHeatmap(
+      input$recurrenceStartDate,
+      input$recurrenceEndDate,
+      input$minMonthsFollowup,
+      input$maxYearsFollowup,
+      input$recurrenceSelectedOrgans,
+      input$recurrenceSelectedDiagnosisType,
+      input$recurrenceSelectedSubtypes,
+      input$recurrenceSelectedGenders,
+      input$recurrenceSelectedModality,
+      input$recurrenceTumourSizeRange[1],
+      input$recurrenceTumourSizeRange[2],
+      interactive = TRUE,
+      dischargeMonths = input$dischargeMonths
+    )
+  })
+  
+  output$plotImagingFollowupHeatmap <- plotly::renderPlotly({
+    p <- finalImagingFollowupHeatmapInput()
+    if (inherits(p, "ggplot")) plotly::ggplotly(p) else p   # ggplot only for the no-data case
+  })
+  
 }

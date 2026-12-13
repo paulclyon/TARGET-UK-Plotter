@@ -196,6 +196,10 @@ makeTciCalendar <- function(startDate, dateToShow, reportOrgans, includeTreated 
     {
       newCalendarProperties <- newCalendarProperties %>% mutate(borderColor = "#00008b")
     }
+    else
+    {
+      newCalendarProperties <- newCalendarProperties %>% mutate(borderColor = "#FFFFFF")
+    }
     calendarPropertiesStatus <- rbind(calendarPropertiesStatus, newCalendarProperties)
   }
 
@@ -203,12 +207,20 @@ makeTciCalendar <- function(startDate, dateToShow, reportOrgans, includeTreated 
   if (nrow(tciData) > 0)
   {
     
-    # Ensure any Treated event before today -> red text
+    # Set default text colour to black
     if (!"color" %in% names(tciData)) {
-      tciData$color <- "#000000"     # Default text colour (black if not already set)
+      tciData$color <- "#000000"
     }
+    
     today <- Sys.Date()
-    tciData$color[ tciData$status != "Treated" & tciData$start < today ] <- "#90EE90"  # This is TCI Passed
+    
+    # Past events are grey, unless already Treated
+    tciData$color[tciData$start < today] <- "#808080"
+    
+    # TCI Passed events are green
+    tciData$color[
+      tciData$status != "Treated" & tciData$start < today
+    ] <- "#90EE90"
     
     # The visibleEventCount is set to the max events on any day, fallback to 3 if can't compute it
     visible_count <- tryCatch({
@@ -268,6 +280,12 @@ makeCalendarHeatmap <- function(startDate, reportOrgans = NA, includeTreated, an
   firstDateOfYear <- format(ymd(startDate),"%Y-01-01")
   
   tciData <- getTciData(firstDateOfYear, reportOrgans, includeTreated, anonymised = anonymised)
+  
+  # Correct bad data - Future events cannot be Treated
+  tciData$status[
+    tciData$status == "Treated" & tciData$start > Sys.Date()
+  ] <- "Confirmed"
+  
   calendarYear <- year(startDate)
   
   # We need to remove everything from tciData but the current year of interest

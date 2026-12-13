@@ -150,6 +150,7 @@ initialiseGlobals <- function()
   cctaeGradeFactors              <<- c()
   organFactors                   <<- c()
   cancerOrganFactors             <<- c()
+  imaging.followup.list          <<- list()
   
   # The major dataframes
   rxDoneData                     <<- NA

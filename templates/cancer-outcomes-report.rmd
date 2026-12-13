@@ -19,7 +19,9 @@ params:
   report_include_ignore_first_ltp: FALSE
   report_min_months_followup: 3
   report_max_years_followup: 5
+  report_min_months_imaging_followup: 12
   report_cancer_anonymised: TRUE
+  report_publication_ready: FALSE
 ---
 
 ```{css, echo=FALSE}
@@ -93,10 +95,12 @@ report_include_postcode_map     <- params$report_include_postcode_map
 report_min_tumour_size          <- params$report_min_tumour_size
 report_max_tumour_size          <- params$report_max_tumour_size
 report_include_ignore_first_ltp <- isTRUE(params$report_include_ignore_first_ltp)
+report_publication_ready        <- isTRUE(params$report_publication_ready)
 report_max_years_followup       <- as.numeric(params$report_max_years_followup)
 report_min_months_followup      <- as.numeric(params$report_min_months_followup)
 reportStart                     <- as.Date(params$report_start_date)
 reportEnd                       <- as.Date(params$report_end_date)
+report_min_months_imaging_followup <- as.numeric(params$report_min_months_imaging_followup)
 reportAnonymised                <- isTRUE(params$report_cancer_anonymised)
 
 if (is.null(report_modality) || length(report_modality) == 0)
@@ -277,7 +281,8 @@ reportSurvivalPlot <- function(survivalType = 2, ignoreFirstLTP = FALSE) {
     maxYearsFollowup = report_max_years_followup,
     minTumourSize = report_min_tumour_size,
     maxTumourSize = report_max_tumour_size,
-    ignoreFirstLTP = ignoreFirstLTP
+    ignoreFirstLTP = ignoreFirstLTP,
+    publicationReady = report_publication_ready
   )
 }
 
@@ -298,7 +303,8 @@ reportRecurrencePlot <- function(
         minTumourSize = report_min_tumour_size,
         maxTumourSize = report_max_tumour_size,
         ignoreFirstLTP = ignoreFirstLTP,
-        ltpAnalysisUnit = ltpAnalysisUnit
+        ltpAnalysisUnit = ltpAnalysisUnit,
+        publicationReady = report_publication_ready
     )
     plot_fit_list_result
 }
@@ -1282,6 +1288,117 @@ if (report_include_ignore_first_ltp)
   print(survival_ltp_free_css_ignore[[1]]) # This needs to be printed as they are in an if statement, its the way knit works
 }
 
+```
+
+## Imaging follow-up
+```{r imaging-followup-heatmap, echo=FALSE, fig.height=7.5, fig.keep='last'}
+
+progress$set(
+  value = 0.78,
+  message = "Generating imaging follow-up plot ..."
+)
+
+imagingSummary <- NULL
+imagingCounts  <- NULL
+imagingGaps    <- NULL
+
+if (exists("makeImagingFollowupHeatmap", mode = "function") &&
+    exists("imaging.followup.list") && length(imaging.followup.list) > 0) {
+
+  imagingFollowupPlot <- tryCatch(
+    makeImagingFollowupHeatmap(
+      strStart              = format(reportStart, "%d/%m/%Y"),
+      strEnd                = format(reportEnd, "%d/%m/%Y"),
+      minMonthsFollowup     = 0,
+      maxYearsFollowup      = report_max_years_followup,
+      selectedOrgans        = report_organs,
+      selectedDiagnosisType = report_diagnosis_type,
+      selectedSubtypes      = report_subtypes,
+      selectedGenders       = report_genders,
+      selectedModality      = report_modality,
+      minTumourSize         = report_min_tumour_size,
+      maxTumourSize         = report_max_tumour_size,
+      interactive           = FALSE,
+      dischargeMonths       = report_min_months_imaging_followup
+    ),
+    error = function(e) {
+      ggplot() +
+        annotate("text", x = 0.5, y = 0.5, size = 5,
+                 label = paste("Imaging follow-up plot unavailable:", conditionMessage(e))) +
+        theme_void()
+    }
+  )
+
+  imagingSummary <- attr(imagingFollowupPlot, "summaryLines")
+  imagingCounts  <- attr(imagingFollowupPlot, "groupCounts")
+  imagingGaps    <- attr(imagingFollowupPlot, "followupGaps")
+
+  invisible(print(imagingFollowupPlot +
+          theme(legend.position = "none",
+                plot.caption = element_blank())))
+} else {
+  cat("Imaging follow-up data is not available in the report environment.")
+}
+```
+
+```{r imaging-followup-key, echo=FALSE, results='asis'}
+
+if (!is.null(imagingSummary)) {
+
+  sw <- function(colour, label, border = "#9AA3AF")
+    sprintf('<span style="display:inline-block;width:12px;height:12px;background:%s;border:1px solid %s;vertical-align:middle;margin-right:5px;"></span>%s',
+            colour, border, label)
+
+  fade <- '<span style="display:inline-block;width:12px;height:12px;background:linear-gradient(to right,#2E9E5B,#F2C230,#E5172B);border:1px solid #9AA3AF;vertical-align:middle;margin-right:5px;"></span>'
+
+  key_items <- c(
+    sw("#2E9E5B", paste0("Imaging done (first ", report_min_months_imaging_followup, " months)")),
+    paste0(fade, "Overdue: last scan fades green to red"),
+    sw("#FDE68A", "No follow-up imaging"),
+    sw("#EEF1F5", "No scan recorded"),
+    sw("#3B7DD8", paste0("Imaging after ", report_min_months_imaging_followup, " months"))
+  )
+  
+  summary_txt <- gsub("<[^>]+>", "", imagingSummary[-1])   # drop the "Summary" heading
+
+  cat(
+    '<div style="display:flex;gap:30px;align-items:flex-start;font-size:12px;margin-top:6px;">',
+    '<div style="flex:1;"><b>Key</b><br>',
+    paste(key_items, collapse = "<br>"),
+    '<br><span style="color:#6B7280;">Pale line: no scan recorded since, up to today.',
+    ' Vertical line: ', report_min_months_imaging_followup, '-month minimum imaging follow-up.</span></div>',
+    '<div style="flex:1;border:1px solid #D1D5DB;background:#F9FAFB;padding:6px 10px;"><b>Summary</b><br>',
+    paste(summary_txt, collapse = "<br>"),
+    '</div></div>'
+  )
+}
+```
+
+
+```{r imaging-followup-lists, echo=FALSE, results='asis'}
+
+if (!is.null(imagingGaps) && nrow(imagingGaps) > 0) {
+
+  ids <- if (reportAnonymised) {
+    anonymise_ptid(imagingGaps$PtID)
+  } else {
+    ifelse(is.na(imagingGaps$MRN) | imagingGaps$MRN == "", imagingGaps$PtID, imagingGaps$MRN)
+  }
+  ids <- paste0(ids, ifelse(imagingGaps$overdueNow, "*", ""))
+
+  none <- ids[imagingGaps$group == "none"]
+  lost <- ids[imagingGaps$group == "lost"]
+
+  cat('<div style="font-size:12px;margin-top:8px;">')
+  if (length(none) > 0)
+    cat('<p><b>No follow-up imaging (', length(none), '):</b> ',
+        paste(none, collapse = ", "), '</p>', sep = "")
+  if (length(lost) > 0)
+    cat('<p><b>Lost to follow-up (', length(lost), '):</b> ',
+        paste(lost, collapse = ", "), '</p>', sep = "")
+
+  cat('</div>')
+}
 ```
 
 ## Adverse events
