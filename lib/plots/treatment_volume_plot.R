@@ -1,9 +1,23 @@
-makeRxVolumePlot <- function(filteredRxDoneData, volumePlotDuration) {
+makeRxVolumePlot <- function(filteredRxDoneData, volumePlotDuration)
+{
+  stopifnot(length(volumePlotDuration) == 1)
+  
   # Organ colour scale
-  orgColors <- brewer.pal(length(organFactors), "Pastel1")
+  nOrgan <- length(organFactors)
+  orgColors <- if (nOrgan <= 9) {
+    RColorBrewer::brewer.pal(max(3, nOrgan), "Pastel1")[seq_len(nOrgan)]
+  } else {
+    grDevices::colorRampPalette(RColorBrewer::brewer.pal(9, "Pastel1"))(nOrgan)
+  }
   names(orgColors) <- organFactors
   orgColScale <- scale_fill_manual(name = "Organ", values = orgColors)
 
+  if (nrow(filteredRxDoneData) == 0 ||
+      all(is.na(filteredRxDoneData$RxDate))) {
+    volumePlot <<- noDataPlot("No treatments for the selected filters")
+    return(volumePlot)
+  }
+  
   bucketStarts <- seq(
     lubridate::floor_date(min(filteredRxDoneData$RxDate), volumePlotDuration),
     lubridate::floor_date(max(filteredRxDoneData$RxDate), volumePlotDuration),
@@ -57,7 +71,7 @@ makeRxVolumePlot <- function(filteredRxDoneData, volumePlotDuration) {
     )
   }
   
-  if (!is.null(nrow(filteredRxDoneData))) {
+  if (nrow(filteredRxDoneData) > 0) {
     if (volumePlotDuration == "year") {
       yAxisFreq <- 5
     } else if (volumePlotDuration %in% c("month", "quarter")) {
@@ -67,6 +81,16 @@ makeRxVolumePlot <- function(filteredRxDoneData, volumePlotDuration) {
       yAxisFreq <- 1
     }
 
+    bucketCounts <- table(
+      lubridate::floor_date(
+        filteredRxDoneData$RxDate,
+        volumePlotDuration
+      )
+    )
+    
+    maxCount <- max(bucketCounts)
+    yAxisMax <- ceiling(maxCount / yAxisFreq) * yAxisFreq
+    
     volumePlot <<- ggplot(filteredRxDoneData, aes(
       x = lubridate::floor_date(RxDate, volumePlotDuration), fill = Organ,
       text = paste(
@@ -78,7 +102,10 @@ makeRxVolumePlot <- function(filteredRxDoneData, volumePlotDuration) {
       geom_bar() +
       theme(axis.text.x = element_text(angle = 45, vjust = 0.5, hjust = 1)) +
       xAxisScale +
-      scale_y_continuous(breaks = seq(0, 100, by = yAxisFreq)) + # Use this to get an integer y-axis, the 100 is the number of max ticks after which x>100 still plots tickless
+      scale_y_continuous(
+        breaks = seq(0, yAxisMax + yAxisFreq, by = yAxisFreq),
+        expand = expansion(mult = c(0, 0.05))
+      ) +
       labs(
         x = "Date",
         y = paste0(

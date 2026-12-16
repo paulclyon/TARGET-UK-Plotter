@@ -700,7 +700,7 @@ processData <- function()
           tumourSizeListThisRef <- NA
           tumourSizeListAll <- NA
           maxTumourSize <- NA
-          modalityForRx <- NA
+          modalityForRx <- "Unspecified"
           tumourCount <- 0 # Keep tabs on how many tumours were treated in this episode - important for per lesion LTP analysis later
           
           if (!is.na(rxTableJSON) && str_length(rxTableJSON) > 0 )
@@ -723,22 +723,33 @@ processData <- function()
             # For each row in the matrix find out which modality has been used
             # Once a modality has been found we are done as we make assumption we don't mix and max for any given case
             # If there are multiple modalities for different tumours, multiple organs, the code is not that clever yet...
-            for (j in 1:nrow(rxTable.df))
+            # Determine modality used for this treatment
+            # Assumes modalities are not mixed within a treatment
+            modalityForRx <- "Unspecified"
+            
+            for (j in seq_len(nrow(rxTable.df)))
             {
-              modalityForRx <- rxTable.df$modality[j]
-              if (!is.na(modalityForRx))
-              {
-                # These must match the modality radiobutton options is app.R
-                modalityForRx <- switch(modalityForRx, "M"="Microwave", "C"="Cryotherapy", "R"="Radiofrequency", "Other/Unknown")
+              rawModality <- rxTable.df$modality[j]
+              
+              if (!is.na(rawModality) && trimws(rawModality) != "") {
+                
+                # These must match the modality radio button options in app.R
+                modalityForRx <- switch(
+                  rawModality,
+                  "M" = "Microwave",
+                  "C" = "Cryotherapy",
+                  "R" = "Radiofrequency",
+                  "Unspecified"
+                )
+                
                 break
               }
-              else
-              {
-                modalityForRx <- "Other/Unknown"
-              }
             }
-            # This is like 'microwave,cryotherapy' but won't repeat e.g. not 'microwave,cryotherapy,cryotherapy'
-            modalityListForThisPatient <- unique(append(modalityListForThisPatient, modalityForRx))
+            
+            # This is like 'microwave,cryotherapy' but won't repeat
+            modalityListForThisPatient <- unique(
+              append(modalityListForThisPatient, modalityForRx)
+            )
             
             # Read all tumour sizes for this referral
             tumourSizes <- suppressWarnings(as.numeric(rxTable.df$lesion.size))

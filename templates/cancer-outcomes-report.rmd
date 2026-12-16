@@ -1051,14 +1051,49 @@ if (nrow(sessions_per_year) > 0) {
 }
 ```
 
-## Tumour size and sex distribution
+## Tumour Details & Patient Demographics
 
-```{r tumour-size-and-demographics, echo=FALSE, results='asis'}
+```{r tumour-details-and-demographics, echo=FALSE, results='asis'}
 
 progress$set(
   value = 0.4,
   message = "Generating tumour data and demongraphics ..."
 )
+
+# Histological subtype table (from the per-patient cancer table)
+col_or_na <- function(df, col) if (col %in% names(df)) as.character(df[[col]]) else rep(NA_character_, nrow(df))
+
+hist_tbl <- if (nrow(patient_data) > 0 && "DiagnosisType" %in% names(patient_data)) {
+  patient_data |>
+    dplyr::mutate(
+      Histology = dplyr::case_when(
+        DiagnosisType == "P" ~ col_or_na(patient_data, "Diagnosis1o"),
+        DiagnosisType == "S" ~ col_or_na(patient_data, "Diagnosis2o"),
+        DiagnosisType == "B" ~ col_or_na(patient_data, "DiagnosisBn"),
+        DiagnosisType == "U" ~ col_or_na(patient_data, "DiagnosisUn"),
+        TRUE ~ NA_character_
+      ),
+      Histology = ifelse(is.na(Histology) | trimws(Histology) == "", "Not recorded", Histology),
+      Type = dplyr::recode(DiagnosisType,
+                           "P" = "Primary", "S" = "Secondary",
+                           "B" = "Benign", "U" = "Unknown", .default = "Unknown")
+    ) |>
+    dplyr::count(Type, Histology, name = "n") |>
+    dplyr::arrange(Type, dplyr::desc(n)) |>
+    dplyr::mutate(`%` = scales::percent(n / sum(n), accuracy = 0.1)) |>
+    dplyr::rename(`Diagnosis type` = Type, `Histological subtype` = Histology, Count = n)
+} else {
+  tibble::tibble(`Diagnosis type` = character(0), `Histological subtype` = character(0),
+                 Count = integer(0), `%` = character(0))
+}
+
+hist_html <- if (nrow(hist_tbl) > 0) {
+  kable(hist_tbl, caption = "Histological subtypes", align = c("l", "l", "c", "c")) |>
+    kableExtra::kable_styling(full_width = FALSE) |>
+    as.character()
+} else {
+  "<p><i>No histological subtype data available.</i></p>"
+}
 
 # Tumour size table
 tumour_tbl <- tibble::tibble(
@@ -1127,6 +1162,7 @@ cat(
   '<div style="flex:1;">', demo_html, '</div>',
   '</div>'
 )
+cat('<div style="margin-top:15px;">', hist_html, '</div>')
 ```
 
 

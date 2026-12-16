@@ -57,7 +57,7 @@ recurrencePlotTab <- function()
           choices = c("All"),
           selected = "All"
         ),
-        uiOutput("recurrenceHelpUI")
+        numericInput("dischargeMonths", "Min. Imaging F/U (months)", value = 12, min = 3, max = 60, step = 3)
       ),
       column(
         width = 4,
@@ -84,7 +84,7 @@ recurrencePlotTab <- function()
           "Tumour Size (mm)",
           min = 0, max = 100, value = c(0, 100), step = 1, ticks = TRUE
         ),
-        numericInput("dischargeMonths", "Min. Imaging F/U (months)", value = 12, min = 3, max = 60, step = 3)
+        uiOutput("recurrenceHelpUI")
       )
     ),
     fluidRow(

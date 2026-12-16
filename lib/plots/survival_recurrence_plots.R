@@ -117,121 +117,80 @@ noDataPlot <- function(msg = "No data available for selected filters")
     theme_void()
 }
 
+# With a single organ some survfit objects have no strata, which breaks the colour/legend logic.
+# Strata must hold the number of time points per stratum (not the number of groups).
+forceSingleStrata <- function(fit, organLevels)
+{
+  if (length(organLevels) == 1 && is.null(fit$strata)) {
+    fit$strata <- structure(length(fit$time), names = organLevels[1])
+  }
+  fit
+}
+
 makeSurvivalPlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYearsFollowup = 5, selectedOrgans, selectedDiagnosisType, selectedSubtypes, selectedGenders, selectedModality = "All", survivalType, ignoreFirstLTP = FALSE, minTumourSize = NULL, maxTumourSize = NULL, publicationReady = FALSE)
 {
-    
-  # Filter the data using helper function
   filteredSurvivalData <- filterPatientData(
-    strStart,
-    strEnd,
-    selectedOrgans,
-    selectedDiagnosisType,
-    selectedSubtypes,
-    selectedGenders,
-    selectedModality,
-    minTumourSize,
-    maxTumourSize
+    strStart, strEnd, selectedOrgans, selectedDiagnosisType,
+    selectedSubtypes, selectedGenders, selectedModality,
+    minTumourSize, maxTumourSize
   )
-
-  # This is the bit where we think about the number of Rx (ablations) before we call LR
-  # So if LTPCountMax is just 1, we dont count it as real LR if ignoreFirstLTP is TRUE
-  # A way to do this is to change the StatusLTPF/LTPFOS/LTPFCSS column status to 1 for all those recurring after just 1 Rx, if not deceased, as follows
+  
   if (ignoreFirstLTP)
     filteredSurvivalData <- applyIgnoreFirstLTP(filteredSurvivalData)
   
-  # Get rid of anything which doesn't have the necessary recurrence data, so that we know if its going to be an empty fit before we fit it
-  #filteredSurvivalData <- filteredSurvivalData |>
-  #  filter(!is.na(TimeLTPF), !is.na(StatusLTPF))
-  # -- this is specific to the radiobutton
-  
-  # If no rows to plot, let the user know there is no data
   if (nrow(filteredSurvivalData) == 0) {
     return(list(noDataPlot(), NULL))
   }
   
-  # Censoring = 1=censored, 2=dead - 
-  # The sample is censored in that you only know that the individual survived up to the loss to followup,
-  # but you don't know anything about survival after that. I used to have 0=alive, but this isn't recognised
-  # See https://thriv.github.io/biodatasci2018/r-survival.html
-  #survivalFit         <- survfit(Surv(Time, Status)~1,     data = filteredSurvivalData)
-  #survivalFit         <- survfit(Surv(Time, Status)~Sex,   data = filteredSurvivalData)
+  # Drop unused organ levels so unticking a subtype can't leave an empty stratum
+  filteredSurvivalData$Organ <- droplevels(factor(filteredSurvivalData$Organ))
   
-  # Switch on the radiobutton for Survival Type
-  if (survivalType == 0)  # This is plain old overall survival
+  if (survivalType == 0)
   {
-    survivalFit        <- ggsurvfit::survfit2(Surv(TimeSurvival, StatusOverallSurvival)~Organ, 
-                                              data = filteredSurvivalData,
-                                              start.time = 0) # The start.time avoids error messages when the last imaging date is before 1st Rx date (captured elswhere as data integrity)
-    titleStr           <- "Overall Survival"
-    
+    survivalFit <- ggsurvfit::survfit2(Surv(TimeSurvival, StatusOverallSurvival) ~ Organ,
+                                       data = filteredSurvivalData, start.time = 0)
+    titleStr <- "Overall Survival"
   }
-  else if (survivalType == 1) # This is cancer specific survival
+  else if (survivalType == 1)
   {
-    survivalFit        <- ggsurvfit::survfit2(Surv(TimeSurvival, StatusCancerSpecificSurvival)~Organ,
-                                              data = filteredSurvivalData,
-                                              start.time = 0) # The start.time avoids error messages when the last imaging date is before 1st Rx date (captured elswhere as data intergrity)
-    titleStr           <- "Cancer Specific Survival"
-    
+    survivalFit <- ggsurvfit::survfit2(Surv(TimeSurvival, StatusCancerSpecificSurvival) ~ Organ,
+                                       data = filteredSurvivalData, start.time = 0)
+    titleStr <- "Cancer Specific Survival"
   }
-  else if (survivalType == 2)  # This is LTPF overall survival
+  else if (survivalType == 2)
   {
-    survivalFit        <- ggsurvfit::survfit2(Surv(TimeLTPFOS, StatusLTPFOS)~Organ,
-                                              data = filteredSurvivalData,
-                                              start.time = 0) # The start.time avoids error messages when the last imaging date is before 1st Rx date (captured elswhere as data intergrity)
-    
+    survivalFit <- ggsurvfit::survfit2(Surv(TimeLTPFOS, StatusLTPFOS) ~ Organ,
+                                       data = filteredSurvivalData, start.time = 0)
     if (isTRUE(publicationReady))
     {
-      titleStr          <- "LTP-Free Overall Survival"
+      titleStr <- "LTP-Free Overall Survival"
       if (ignoreFirstLTP) titleStr <- paste0(titleStr, "*")
     }
     else
     {
-      titleStr         <- paste0("LTP-Free Overall Survival (ignore first LTP=",ignoreFirstLTP,")")
+      titleStr <- paste0("LTP-Free Overall Survival (ignore first LTP=", ignoreFirstLTP, ")")
     }
   }
-  else if (survivalType == 3)  # This is LTPF cancer specific survival
+  else if (survivalType == 3)
   {
-    survivalFit        <- ggsurvfit::survfit2(Surv(TimeLTPFCSS, StatusLTPFCSS)~Organ,
-                                              data = filteredSurvivalData,
-                                              start.time = 0) # The start.time avoids error messages when the last imaging date is before 1st Rx date (captured elswhere as data intergrity)
-
+    survivalFit <- ggsurvfit::survfit2(Surv(TimeLTPFCSS, StatusLTPFCSS) ~ Organ,
+                                       data = filteredSurvivalData, start.time = 0)
     if (isTRUE(publicationReady))
     {
-      titleStr         <- "LTP-Free Cancer Specific Survival"
+      titleStr <- "LTP-Free Cancer Specific Survival"
       if (ignoreFirstLTP) titleStr <- paste0(titleStr, "*")
     }
     else
     {
-      titleStr         <- paste0("LTP-Free Cancer Specific Survival (ignore first LTP=",ignoreFirstLTP,")")
+      titleStr <- paste0("LTP-Free Cancer Specific Survival (ignore first LTP=", ignoreFirstLTP, ")")
     }
   }
   
-  # When only one organ is present, ggsurvfit's default single-level set the colour to red not boring gray!
-  organLevels <- unique(filteredSurvivalData$Organ)
-  organLevels <- organLevels[!is.na(organLevels)]
-  singleGroupColour <- if (length(organLevels) == 1) {
-    setNames("red", organLevels[1])
-  } else {
-    NULL
-  }
+  # When only one organ is present, ggsurvfit's default single-level colour is red, so force a colour
+  organLevels <- levels(filteredSurvivalData$Organ)
+  singleGroupColour <- if (length(organLevels) == 1) setNames("red", organLevels[1]) else NULL
+  survivalFit <- forceSingleStrata(survivalFit, organLevels)
   
-  # So if there is only one organ there is no strata name, but we want strata name to be e.g. kidney, so force it for curve colour
-  if (length(organLevels) == 1 && is.null(survivalFit$strata)) {
-    survivalFit$strata <- structure(
-      length(survivalFit$n),
-      names = organLevels[1]
-    )
-  }
-  
-  # Original method but don't know how to change risk table to just e.g. 5 follow-up years
-  #survivalPlot         <- ggsurvplot(survivalFit,
-  #                                   ylab = "Probability",
-  #                                   xlab = titleStr,   risk.table = TRUE,
-  #                                   ggtheme = theme(plot.title = element_text(hjust = 0.5)))
-  #survivalPlot$plot    <- survivalPlot$plot + coord_cartesian(xlim = c(0, maxYearsFollowup))
-  #survivalPlot
-  
-  # Newwer method, which requires survfit2 wrapper rather than survfit, and allows maxYears on plot + table
   year_breaks <- seq(0, maxYearsFollowup, by = 1)
   survivalPlot <- survivalFit |>
     ggsurvfit(linewidth = 1) +
@@ -239,7 +198,7 @@ makeSurvivalPlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYearsFo
     add_censor_mark() +
     add_risktable(
       times = year_breaks,
-      risktable_height = 0.35,   # was 0.25 (default) — bump up to give the table more room
+      risktable_height = 0.35,
       risktable_stats = c(
         "n.risk",
         "{scales::percent(estimate, accuracy = 0.1)}",
@@ -257,10 +216,9 @@ makeSurvivalPlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYearsFo
         axis.text.y  = element_text(size = 14, face = "bold"),
         axis.title.y = element_blank(),
         axis.text.x  = element_text(size = 12),
-        axis.title.x = element_blank()   # or size it up if you want to keep "time"
+        axis.title.x = element_blank()
       )
     ) +
-    #add_quantile(y_value = 0.6, color = "gray50", linewidth = 0.75) +
     {
       if (!is.null(singleGroupColour)) {
         scale_color_manual(values = singleGroupColour)
@@ -270,9 +228,9 @@ makeSurvivalPlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYearsFo
     coord_cartesian(xlim = c(-0.4, maxYearsFollowup + 0.3), expand = FALSE) +
     labs(title = titleStr, y = "Probability", x = "Time (Years)") +
     theme(
-      plot.margin = margin(10, 20, 10, 10),  # Give a little breathing space so we don't clip values in the risk table
-      axis.text = element_text(size = 14),   # axis tick labels
-      axis.title = element_text(size = 16)   # axis titles
+      plot.margin = margin(10, 20, 10, 10),
+      axis.text = element_text(size = 14),
+      axis.title = element_text(size = 16)
     )
   
   list(survivalPlot, survivalFit)
@@ -281,73 +239,47 @@ makeSurvivalPlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYearsFo
 # This can do both per-patient and per-tumour LTP analysis
 makeRecurrencePlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYearsFollowup = 100, selectedOrgans, selectedDiagnosisType, selectedSubtypes, selectedGenders, selectedModality = "All", ignoreFirstLTP = FALSE, minTumourSize = NULL, maxTumourSize = NULL, ltpAnalysisUnit = "patient", publicationReady = FALSE)
 {
-  # Filter the using helper function
   filteredSurvivalData <- filterPatientData(
-    strStart,
-    strEnd,
-    selectedOrgans,
-    selectedDiagnosisType,
-    selectedSubtypes,
-    selectedGenders,
-    selectedModality,
-    minTumourSize,
-    maxTumourSize
+    strStart, strEnd, selectedOrgans, selectedDiagnosisType,
+    selectedSubtypes, selectedGenders, selectedModality,
+    minTumourSize, maxTumourSize
   )
   
-  # This is the bit where we think about the number of Rx (ablations) before we call LR
-  # So if LTPCountMax is just 1, we dont count it as real LR if ignoreFirstLTP is TRUE
-  # A way to do this is to change the StatusLTPF column status to 1 for all those recurring after just 1 Rx, as follows
   if (ignoreFirstLTP)
     filteredSurvivalData <- applyIgnoreFirstLTP(filteredSurvivalData)
   
-  # Switch between per-patient and per-lesion LTP analysis
-  # Per-patient: time-to-LTP measured from date of first Rx across all referrals (current approach)
-  # Per-lesion:  time-to-LTP measured from the Rx date of the specific referral where LTP occurred,
-  #              requires ltp.list to have been populated in the EDC imaging follow-up matrix
   if (ltpAnalysisUnit == "patient")
   {
-    # Per-patient analysis (existing behaviour)
-    
-    # Get rid of anything which doesn't have the necessary recurrence data, so that we know if its going to be an empty fit before we fit it
     filteredSurvivalData <- filteredSurvivalData |>
       filter(!is.na(TimeLTPF), !is.na(StatusLTPF), TimeLTPF >= 0)
     
-    # If no rows to plot, let the user know there is no data
     if (nrow(filteredSurvivalData) == 0) {
       return(list(noDataPlot(), NULL))
     }
     
-    # Censoring = 1=censored, 2=recurred (almost treat as if death) - 
-    # The sample is censored in that you only know that the individual survived up to the loss to followup,
-    # but you don't know anything about survival after that. I used to have 0=alive, but this isn't recognised
-    # See https://thriv.github.io/biodatasci2018/r-survival.html
-    # StatusLTPF == 2 evaluates to FALSE for all censored rows (value=1) and TRUE for event rows (value=2), regardless of whether any events are present
+    filteredSurvivalData$Organ <- droplevels(factor(filteredSurvivalData$Organ))
+    
     recurrenceFit <- ggsurvfit::survfit2(Surv(TimeLTPF, StatusLTPF == 2) ~ Organ,
-                                         data = filteredSurvivalData,
-                                         start.time = 0) # The start.time avoids error messages when the last imaging date is before 1st Rx date (captured elswhere as data intergrity)
+                                         data = filteredSurvivalData, start.time = 0)
+    organLevels <- levels(filteredSurvivalData$Organ)
+    
     if (isTRUE(publicationReady))
     {
-      titleStr    <- "Local Tumour Progression Free Analysis (Per Patient)"
+      titleStr <- "Local Tumour Progression Free Analysis (Per Patient)"
       if (ignoreFirstLTP) titleStr <- paste0(titleStr, "*")
     }
     else
     {
-      titleStr    <- paste0("Local Tumour Progression Free Analysis (Per Patient, ignore first LTP=",ignoreFirstLTP,")")
+      titleStr <- paste0("Local Tumour Progression Free Analysis (Per Patient, ignore first LTP=", ignoreFirstLTP, ")")
     }
   }
   else
   {
-    # Per-lesion analysis
-    # cancerPerLesionData is pre-built in postProcessData() and contains all malignant referral episodes
-    # with TimeLTPEpisode and StatusLTPEpisode pre-computed, ready for Kaplan-Meier fitting
-    # Episodes with a confirmed LTP event (ltp.list populated) have StatusLTPEpisode=2
-    # Episodes without a confirmed LTP event are censored at last imaging date with StatusLTPEpisode=1
     if (!is.data.frame(cancerPerLesionData) || nrow(cancerPerLesionData) == 0)
     {
       return(list(noDataPlot(), NULL))
     }
     
-    # Apply filters to per-lesion data matching those applied to per-patient data above
     start <- as.Date(strStart, "%d/%m/%Y")
     end   <- as.Date(strEnd, "%d/%m/%Y")
     filteredPerLesionData <- cancerPerLesionData[
@@ -392,41 +324,29 @@ makeRecurrencePlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYears
         Reduce(
           `|`,
           lapply(selectedModality, function(m)
-            grepl(m,
-                  filteredPerLesionData$RxModality,
-                  fixed = TRUE)
+            grepl(m, filteredPerLesionData$RxModality, fixed = TRUE)
           )
         ),
       ]
     }
     
-    # Filter by tumour size if specified — episodes with no recorded size are kept
     if (!is.null(minTumourSize) && !is.null(maxTumourSize))
       filteredPerLesionData <- filteredPerLesionData[
         is.na(filteredPerLesionData$TumourSize) |
           (filteredPerLesionData$TumourSize >= minTumourSize &
              filteredPerLesionData$TumourSize <= maxTumourSize), ]
     
-    # Get rid of anything which doesn't have the necessary recurrence data
     filteredPerLesionData <- filteredPerLesionData[
       !is.na(filteredPerLesionData$TimeLTPEpisode) &
         !is.na(filteredPerLesionData$StatusLTPEpisode), ]
     
-    # So the LTPCount is encoded 0: No LTP, 1: 1st LTP, 2: 2nd LTP, 3: >2nd LTP
-    # Note that LTPCount is effectively like a cumulative global: i.e. allow up to 2 recurrences before calling LTP
-    # For per-lesion: censor an episode's LTP if the patient had a subsequent ablation after it
-    # i.e. the LTP was "managed" by re-treatment rather than being terminal
-    # laterRxCount == 0: no re-treatment after LTP → terminal event, keep
-    # laterRxCount == 1: one re-treatment → managed LTP, censor
-    # laterRxCount >= 2: two or more re-treatments → recurrent/terminal, keep
     if (ignoreFirstLTP) {
       for (i in which(!is.na(filteredPerLesionData$LTPDate) & 
                       filteredPerLesionData$StatusLTPEpisode == 2)) {
         ptID  <- filteredPerLesionData$PtID[i]
         ltpDt <- filteredPerLesionData$LTPDate[i]
         
-        # CRITICAL: use full cancerPerLesionData not filteredPerLesionData
-        # so that subsequent Rx count is not affected by size/organ filters
+        # Use the full cancerPerLesionData so the re-Rx count isn't affected by size/organ filters
         laterRxCount <- length(unique(
           cancerPerLesionData$RxNo[
             cancerPerLesionData$PtID == ptID & 
@@ -441,63 +361,37 @@ makeRecurrencePlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYears
       }
     }
     
-    # If no rows to plot, let the user know there is no data
     if (nrow(filteredPerLesionData) == 0)
     {
       return(list(noDataPlot(), NULL))
     }
     
+    filteredPerLesionData$Organ <- droplevels(factor(filteredPerLesionData$Organ))
+    
     logger(paste("LTP perLesion analysis: Total No. Filtered Lesions=", nrow(filteredPerLesionData),
                  ", events=", sum(filteredPerLesionData$StatusLTPEpisode == 2, na.rm=TRUE),
                  ", censored=", sum(filteredPerLesionData$StatusLTPEpisode == 1, na.rm=TRUE)), logOnlyAsDebug=TRUE)
     
-    # Censoring = 1=censored, 2=recurred (almost treat as if death) - 
-    # The sample is censored in that you only know that the individual survived up to the loss to followup,
-    # but you don't know anything about survival after that. I used to have 0=alive, but this isn't recognised
-    # See https://thriv.github.io/biodatasci2018/r-survival.html
-    # StatusLTPEpisode == 2 evaluates to FALSE for all censored rows (value=1) and TRUE for event rows (value=2), regardless of whether any events are present
     recurrenceFit <- ggsurvfit::survfit2(
       Surv(TimeLTPEpisode, StatusLTPEpisode == 2) ~ Organ,
-           data = filteredPerLesionData,
-           start.time = 0) # The start.time avoids error messages when the last imaging date is before 1st Rx date (captured elswhere as data intergrity)
+      data = filteredPerLesionData, start.time = 0)
+    organLevels <- levels(filteredPerLesionData$Organ)
+    
     if (isTRUE(publicationReady))
     {
-      titleStr    <- "Local Tumour Progression Free Analysis (Per Lesion)"
+      titleStr <- "Local Tumour Progression Free Analysis (Per Lesion)"
       if (ignoreFirstLTP) titleStr <- paste0(titleStr, "*")
     }
     else
     {
-      titleStr    <- paste0("Local Tumour Progression Free Analysis (Per Lesion, ignore first LTP=",ignoreFirstLTP,")")
+      titleStr <- paste0("Local Tumour Progression Free Analysis (Per Lesion, ignore first LTP=", ignoreFirstLTP, ")")
     }
-    
   }
   
-  # Original method but don't know how to change risk table to just e.g. 5 follow-up years
-  #recurrencePlot       <- ggsurvplot(recurrenceFit,
-  #                                   ylab = "Probability",
-  #                                   xlab = "Time to Local Tumour Progression (Years)",   risk.table = TRUE,
-  #                                   ggtheme = theme(plot.title = element_text(hjust = 0.5)))
-  #recurrencePlot$plot <- recurrencePlot$plot + coord_cartesian(xlim = c(0, maxYearsFollowup))
-  #recurrencePlot
+  # Colour for the single-organ case (organLevels comes from the data that was actually fitted)
+  singleGroupColour <- if (length(organLevels) == 1) setNames("blue", organLevels[1]) else NULL
+  recurrenceFit <- forceSingleStrata(recurrenceFit, organLevels)
   
-  # When only one organ is present, ggsurvfit's default single-level set the colour to red not boring gray!
-  organLevels <- unique(filteredSurvivalData$Organ)
-  organLevels <- organLevels[!is.na(organLevels)]
-  singleGroupColour <- if (length(organLevels) == 1) {
-    setNames("blue", organLevels[1])
-  } else {
-    NULL
-  }
-  
-  # So if there is only one organ there is no strata name, but we want strata name to be e.g. kidney, so force it for curve colour
-  if (length(organLevels) == 1 && is.null(recurrenceFit$strata)) {
-    recurrenceFit$strata <- structure(
-      length(recurrenceFit$n),
-      names = organLevels[1]
-    )
-  }
-  
-  # Newwer method, which requires survfit2 wrapper rather than survfit, and allows maxYears on plot + table
   year_breaks <- seq(0, maxYearsFollowup, by = 1)
   recurrencePlot <- recurrenceFit |>
     ggsurvfit(linewidth = 1) +
@@ -505,7 +399,7 @@ makeRecurrencePlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYears
     add_censor_mark() +
     add_risktable(
       times = year_breaks,
-      risktable_height = 0.35,   # was 0.25 (default) — bump up to give the table more room
+      risktable_height = 0.35,
       risktable_stats = c(
         "n.risk",
         "{scales::percent(estimate, accuracy = 0.1)}",
@@ -523,10 +417,9 @@ makeRecurrencePlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYears
         axis.text.y  = element_text(size = 14, face = "bold"),
         axis.title.y = element_blank(),
         axis.text.x  = element_text(size = 12),
-        axis.title.x = element_blank()   # or size it up if you want to keep "time"
+        axis.title.x = element_blank()
       )
     ) +
-    #  #add_quantile(y_value = 0.6, color = "gray50", linewidth = 0.75) +
     {
       if (!is.null(singleGroupColour)) {
         scale_color_manual(values = singleGroupColour)
@@ -536,13 +429,12 @@ makeRecurrencePlot <- function(strStart, strEnd, minMonthsFollowup = 0, maxYears
     coord_cartesian(xlim = c(-0.4, maxYearsFollowup + 0.3), expand = FALSE) +
     labs(title = titleStr, y = "Probability", x = "Time (Years)") +
     theme(
-      plot.margin = margin(10, 70, 10, 10),  # Give a little breathing space so we don't clip values in the risk table
-      axis.text = element_text(size = 14),   # axis tick labels
+      plot.margin = margin(10, 70, 10, 10),
+      axis.text = element_text(size = 14),
       axis.title.y = element_blank()
-      )
+    )
   list(recurrencePlot, recurrenceFit)
 }
-
 
 # Gaps in imaging cover for one patient (all times in months since first ablation).
 # Only the first `windowMonths` of follow-up are assessed; later scans are bonus data.
@@ -959,7 +851,7 @@ makeImagingFollowupHeatmap <- function(
     if (lineX > xRange[1] && lineX < xRange[2]) {
       shapes[[length(shapes) + 1]] <- list(
         type = "line", xref = "x", yref = "paper",
-        x0 = lineX, x1 = lineX, y0 = 0, y1 = 1,
+        x0 = lineX, x1 = lineX, y0 = 0.8, y1 = 1,
         layer = "above", line = list(color = softRed, width = 1.2))
       annots[[length(annots) + 1]] <- list(
         x = lineX, y = 0, xref = "x", yref = "paper",

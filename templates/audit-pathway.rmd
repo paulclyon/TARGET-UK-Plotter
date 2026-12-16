@@ -370,7 +370,7 @@ buildMultiYearTable <- function(summarise_fn, pct_cols, count_cols, raw_col) {
         !!paste0("n_", lbl) := paste0("N=", n),
         !!paste0("mean_", lbl) := paste0(
           mean,
-          if (i > 1) {
+          if (length(yearWindows) > 1 && i > 1) {
             sapply(Organ, function(org)
               getTTestPValueFromData(
                 rxDoneByYear[[i]],
@@ -862,48 +862,59 @@ generateDTTTable <- function(doneData) {
     )
 }
 
-if (nYears == 1) {
-  # Single year: original simple table
-  generateDTTTable(rxDoneAuditData) |>
-    mutate(`Organ Treated` = paste0(Organ, " (N=", n, ")")) |>
-    select(`Organ Treated`, mean, sd, median, `w10%`, `w21%`) |>
-    kbl(col.names = c("Organ Treated", "Mean time\n(SD)", "Median\n",
-                      "% within 10 days\n(Local std.)", "% within 21 days\n(Local std.)")) |>
-    add_header_above(data.frame(paste0("Time from Referral Received-to-DTT (", yearBasisText, ")\n", auditPeriodText), 5)) |>
-    footnote(wait_time_exclusion_footnote(rxDoneAuditData, "Ref_DTT", "Missing Ref-to-DTT Dates:", "Excluded (negative Ref-to-DTT):")) |>
-    kable_styling(bootstrap_options = c("striped","condensed","responsive"), full_width = TRUE)
-} else {
-  # Multi-year: build wide comparison table
-  dttMulti <- buildMultiYearTable(
-    summarise_fn = generateDTTTable,
-    pct_cols     = c("w10%", "w21%"),
-    count_cols   = c("w10",  "w21"),
-    raw_col      = "Ref_DTT"
-  )
+dttMulti <- buildMultiYearTable(
+  summarise_fn = generateDTTTable,
+  pct_cols     = c("w10%", "w21%"),
+  count_cols   = c("w10", "w21"),
+  raw_col      = "Ref_DTT"
+)
 
-  # Select display columns in year order
-  display_cols <- c("Organ Treated",
-    unlist(lapply(yearLabels, function(lbl) c(
-      paste0("n_", lbl),
-      paste0("mean_", lbl), paste0("median_", lbl),
-      paste0("w10%_", lbl), paste0("w21%_", lbl)
-    )))
-  )
-  
-  col_headers <- c("Organ Treated",
-    rep(c("N", "Mean\n(SD)", "Median\n", "% <=10 days", "% <=21 days"), nYears))
-  
-  span_headers <- c(setNames(1, " "), setNames(rep(5, nYears), yearLabels))
+display_cols <- c(
+  "Organ Treated",
+  unlist(lapply(yearLabels, function(lbl) c(
+    paste0("n_", lbl),
+    paste0("mean_", lbl),
+    paste0("median_", lbl),
+    paste0("w10%_", lbl),
+    paste0("w21%_", lbl)
+  )))
+)
 
-  dttMulti |>
-    select(any_of(display_cols)) |>
-    kbl(col.names = col_headers) |>
-    add_header_above(span_headers) |>
-    add_header_above(setNames(length(col_headers), paste0("Time from Referral Received-to-DTT (", yearBasisText, ")"))) |>
-    footnote(wait_time_exclusion_footnote(rxDoneAuditData, "Ref_DTT", "Missing Ref-to-DTT Dates:", "Excluded (negative Ref-to-DTT):")) |>
-    kable_styling(bootstrap_options = c("striped","condensed","responsive"), font_size = 9, full_width = TRUE) |>
-    add_year_separators(display_cols)
-  }
+col_headers <- c(
+  "Organ Treated",
+  rep(
+    c("N", "Mean\n(SD)", "Median\n", "% <=10 days", "% <=21 days"),
+    nYears
+  )
+)
+
+span_headers <- c(
+  setNames(1, " "),
+  setNames(rep(5, nYears), yearLabels)
+)
+
+selected_dtt <- dttMulti |> select(all_of(display_cols))
+
+selected_dtt |>
+  kbl(col.names = col_headers) |>
+  add_header_above(span_headers) |>
+  add_header_above(
+    setNames(
+      length(col_headers),
+      paste0("Time from Referral Received-to-DTT (", yearBasisText, ")")
+    )
+  ) |>
+  footnote(wait_time_exclusion_footnote(
+    rxDoneAuditData, "Ref_DTT",
+    "Missing Ref-to-DTT Dates:",
+    "Excluded (negative Ref-to-DTT):"
+  )) |>
+  kable_styling(
+    bootstrap_options = c("striped", "condensed", "responsive"),
+    font_size = 9,
+    full_width = TRUE
+  ) |>
+  add_year_separators(display_cols)
 ```
 
 <strong>Table 1</strong>: Referral to Decision to Treat Time (days). Mean (SD), median (in days) and percentage of referrals meeting defined time standards. * Significant difference compared with the preceding year (two-sided independent samples t-test, p < 0.05).

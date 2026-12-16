@@ -174,9 +174,9 @@ auditServer <- function(input, output, session, api, plots)
                         envir = new.env(parent = globalenv()),
                         quiet = TRUE)
     }, error = function(e) { 
-      traceback()
+      print(e)
       logger(conditionMessage(e), TRUE); 
-      showNotification(conditionMessage(e)); 
+      showNotification(conditionMessage(e), type = "error", duration = NULL); 
       return(NULL)
     })
   

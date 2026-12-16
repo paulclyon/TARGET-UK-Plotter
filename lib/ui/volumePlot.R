@@ -61,20 +61,26 @@ volumePlotTab <- function() {
     ),
     fluidRow(box(
       width = 12,
-      plotlyOutput("plotVolume")
+      plotlyOutput("plotVolume"),
+      tableOutput("volumeSummaryTable")
     )),
     detectHeightJS("volumeplots", "plotVolume")
   )
 }
 
-volumePlotServer <- function(input, output, session, api, tariff, plots) {
-  # Note plotly vs. plot gives you the tool tip text
-  output$plotVolume <- renderPlotly({
-    filteredRxDoneData <- rxDoneData |>
+volumePlotServer <- function(input, output, session, api, tariff, plots)
+{
+  filteredRxDoneData <- reactive({
+    rxDoneData |>
       filter(Organ %in% input$volumePlotOrganCheckbox) |>
       filter(RxModality %in% input$volumePlotModalityCheckbox) |>
       filter(RxDate >= input$volumePlotStart) |>
       filter(RxDate <= input$volumePlotEnd)
+  })
+  
+  # Note plotly vs. plot gives you the tool tip text
+  output$plotVolume <- renderPlotly({
+    filteredRxDoneData <- filteredRxDoneData()
 
     # We need to call this as if the duration radiobutton changes, it otherwise doesn't trigger a replot
     p <- makeRxVolumePlot(filteredRxDoneData, input$volumePlotDurationRadio)
@@ -101,6 +107,28 @@ volumePlotServer <- function(input, output, session, api, tariff, plots) {
   )
   })
 
+  output$volumeSummaryTable <- renderTable({
+    
+    volumeData <- filteredRxDoneData()
+    
+    organCounts <- volumeData |>
+      count(Organ, name = "Treated")
+    
+    bind_rows(
+      tibble(
+        Organ = "All Organs",
+        Treated = nrow(volumeData)
+      ),
+      organCounts
+    ) |>
+      rename(
+        `Organ Treated` = Organ,
+        `Number Treated` = Treated
+      )
+    
+  }, striped = TRUE, bordered = TRUE, spacing = "s",
+  align = "lc", width = "50%")
+  
   # ? Not sure what this for ?
   finalVolumePlotInput <- reactive({
     volumePlot
