@@ -472,9 +472,9 @@ processData <- function()
         org <- getDataEntry(paste("ref_organ_", as.integer(iRef), sep = ""), i)
         
         # The older getDataEntry() function/castoRedc library would give "L", "K" etc but the newer gives "Liver", "Kidney" etc which I don't understand!
-        if (is.na(org))
+        if (is.na(org) || trimws(org) == "")
         {
-          org = "Other/Unspecified"
+          org = "Unspecified"
         }
         if (packageVersion("castoRedc") == '1.1.0')
         {

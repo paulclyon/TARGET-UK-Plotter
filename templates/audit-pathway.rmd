@@ -11,7 +11,7 @@ params:
   audit_financial_year: FALSE
   audit_primary_cancers_only: FALSE
   audit_split_primary_secondary: TRUE
-  audit_organs: ["Liver", "Lung", "Kidney", "Adrenal", "Other"]
+  audit_organs: ["Liver", "Lung", "Kidney", "Adrenal", "Other", "Unspecified"]
   audit_rx_pathway_anonymised: TRUE
 ---
 
@@ -64,6 +64,19 @@ knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
 knitr::opts_chunk$set(out.width = "100%")
 knitr::opts_chunk$set(fig.width = 10, fig.height = 5, dpi = 120)
 options(knitr.table.format = "html")
+
+# Wording for readers: "Rx" -> "Treatment", "Ablation Date" -> "Treatment Date"
+relabel <- function(p) {
+  if (!inherits(p, "ggplot")) return(p)
+  for (i in names(p$labels)) {
+    if (is.character(p$labels[[i]])) {
+      p$labels[[i]] <- gsub("Ablation Date", "Treatment Date", p$labels[[i]])
+      p$labels[[i]] <- gsub("Rx ?Date", "Treatment Date", p$labels[[i]])
+      p$labels[[i]] <- gsub("\\bRx\\b", "Treatment", p$labels[[i]])
+    }
+  }
+  p
+}
 library(dplyr)
 library(lubridate)
 library(purrr)
@@ -258,6 +271,16 @@ cleanBase <- function(data) {
 rxWaitClean <- cleanBase(rxWaitData)
 rxDoneClean <- cleanBase(rxDoneData)
 
+# Referral-to-ablation can never be 0 days: a 0 means no referral date was
+# entered. Exclude those from BOTH referral-based intervals (Ref_DTT and
+# Ref_RxDone). DTT_Rx does not depend on the referral date, so it is kept.
+rxDoneClean <- rxDoneClean |>
+  mutate(
+    noRefDate  = !is.na(Ref_RxDone) & Ref_RxDone == 0,
+    Ref_DTT    = replace(Ref_DTT, noRefDate, NA),
+    Ref_RxDone = replace(Ref_RxDone, noRefDate, NA)
+  )
+
 # Organs after optional Primary/Secondary splitting
 table_organs <- sort(unique(rxDoneClean$Organ))
 
@@ -266,6 +289,12 @@ rxDoneByYear <- lapply(yearWindows, function(w) {
   rxDoneClean |> filter(RxDate >= w$start & RxDate <= w$end)
 })
 names(rxDoneByYear) <- yearLabels
+
+hasData      <- vapply(rxDoneByYear, nrow, integer(1)) > 0
+yearWindows  <- yearWindows[hasData]
+yearLabels   <- yearLabels[hasData]
+rxDoneByYear <- rxDoneByYear[hasData]
+nYears       <- length(yearWindows)
 
 # For wait-time plots we still need the full audit-period data frame
 rxDoneAuditData    <- bind_rows(rxDoneByYear)
@@ -311,6 +340,14 @@ getZTestPValueFromTables <- function(current_tbl, preceding_tbl, organ, count_co
             preceding_tbl[preceding_tbl$Organ == organ, n_col])
     )$p.value |> z.significantMarker()
   }, error = function(e) "")
+}
+
+# Total treatments per organ (whether or not the interval is valid), plus an
+# "All Organs" row. Used so tables can show "N valid of N total".
+totalByOrgan <- function(d) {
+  d |>
+    count(Organ, name = "total") |>
+    bind_rows(tibble::tibble(Organ = "All Organs", total = nrow(d)))
 }
 
 # ---------------------------------------------------------------------------
@@ -364,10 +401,14 @@ buildMultiYearTable <- function(summarise_fn, pct_cols, count_cols, raw_col) {
     cur_tbl <- yr_tables[[i]]
     prev_tbl <- if (i > 1) yr_tables[[i-1]] else NULL
   
+    tot <- totalByOrgan(rxDoneByYear[[i]])
+
     add <- cur_tbl |>
-      select(Organ, n, mean, sd, median, all_of(pct_cols)) |>
+      left_join(tot, by = "Organ") |>
+      mutate(total = dplyr::coalesce(as.integer(total), 0L)) |>
+      select(Organ, n, total, mean, sd, median, all_of(pct_cols)) |>
       mutate(
-        !!paste0("n_", lbl) := paste0("N=", n),
+        !!paste0("n_", lbl) := paste0("N=", n, " of ", total),
         !!paste0("mean_", lbl) := paste0(
           mean,
           if (length(yearWindows) > 1 && i > 1) {
@@ -407,14 +448,19 @@ buildMultiYearTable <- function(summarise_fn, pct_cols, count_cols, raw_col) {
       result <- result |> left_join(add, by = "Organ")
     }
   }
+  all_totals <- totalByOrgan(rxDoneAuditData)
+
   result <- result |>
     left_join(overall_counts, by = "Organ") |>
+    left_join(all_totals, by = "Organ") |>
     mutate(
-      `Organ Treated` = paste0(Organ, " (N=", total_n, ")")
+      `Organ Treated` = paste0(Organ, " (N=", total_n, " of ", total, ")")
     ) |>
-    select(`Organ Treated`, everything())
+    select(`Organ Treated`, everything(), -total, -total_n)
   
-  result |> filter(Organ == "All Organs" | Organ %in% table_organs)
+  result |>
+    filter(Organ == "All Organs" | Organ %in% table_organs) |>
+    mutate(`Organ Treated` = gsub("N=NA of NA", "N=0", `Organ Treated`))
 }
 
 # ---------------------------------------------------------------------------
@@ -544,7 +590,9 @@ buildMultiYearBoxplot <- function(value_col, title_str, ylab_str, hlines = list(
     p <- p +
       geom_hline(yintercept = h$y,
                  linetype = "dashed",
-                 colour = h$color)
+                 colour = h$color) +
+      annotate("text", x = Inf, y = h$y, label = paste0(h$y, " days"),
+               hjust = 1.05, vjust = -0.4, size = 3, colour = "black")
   }
 
   auditPeriodText <- paste0(
@@ -682,7 +730,15 @@ negative_value_legend_by_organ <- function(data, value_col, label_prefix = "Excl
 # footnote string, so both exclusion reasons appear together under each
 # table. Returns NULL only if there is nothing to report at all.
 wait_time_exclusion_footnote <- function(data, value_col, missing_label, negative_label) {
+  # list "no referral date" cases separately, so they are not also shown as missing
+  noRef <- NULL
+  if (value_col %in% c("Ref_DTT", "Ref_RxDone")) {
+    noRef <- missing_date_legend_by_organ(
+      data[data$noRefDate, ], value_col, "Excluded (no referral date):")
+    data <- data[!data$noRefDate, ]
+  }
   parts <- c(
+    noRef,
     missing_date_legend_by_organ(data, value_col, missing_label),
     negative_value_legend_by_organ(data, value_col, negative_label)
   )
@@ -767,11 +823,11 @@ val_w90        <- mk_val("w90",  sprintf("%.1f", pct_within(summaryData$Ref_RxDo
 summary_tbl <- tibble::tibble(
   Metric = c(
     "Total Referrals Analysed",
-    "Valid Referrals: Total Treatments (w/Ref + Rx Dates)",
+    "Valid Referrals: Total Treatments (w/Ref + Treatment Dates)",
     "Valid Referrals: Total Tumours Treated",
     "Valid Referrals: Total Patients Treated",
-    "Excluded Referrals (missing Ref or Rx Date)",
-    "Referrals missing DTT date",
+    "Excluded Referrals (missing Ref or Treatment Date)",
+    "Referrals without a valid Referral-to-DTT interval",
     "Mean Referral-to-DTT (days)",
     "% Referral-to-DTT \u2264 10 days",
     "% Referral-to-DTT \u2264 21 days",
@@ -883,7 +939,7 @@ display_cols <- c(
 col_headers <- c(
   "Organ Treated",
   rep(
-    c("N", "Mean\n(SD)", "Median\n", "% <=10 days", "% <=21 days"),
+    c("N valid\n(of all Treatment)", "Mean\n(SD)", "Median\n", "% <=10 days", "% <=21 days"),
     nYears
   )
 )
@@ -917,7 +973,7 @@ selected_dtt |>
   add_year_separators(display_cols)
 ```
 
-<strong>Table 1</strong>: Referral to Decision to Treat Time (days). Mean (SD), median (in days) and percentage of referrals meeting defined time standards. * Significant difference compared with the preceding year (two-sided independent samples t-test, p < 0.05).
+<strong>Table 1</strong>: Referral to Decision to Treat Time (days). Mean (SD), median (in days) and percentage of referrals meeting defined time standards. * Significant difference compared with the preceding year (two-sided independent samples t-test, p < 0.05). N = treatments with a valid (present, non-negative) interval, out of all treatments in that period; means, medians and percentages use the valid N only, and excluded IDs are listed in the footnote.
 
 
 ```{r ref_dtt_boxplot, warning=FALSE}
@@ -932,10 +988,10 @@ buildMultiYearBoxplot(
 )
 ```
 
-<strong>Plot 1</strong>: Referral received to Decision to Treat (DTT) Box-and-Whisker plot. Box represents the interquartile range (Q1–Q3). Horizontal line represents the median. Whiskers represent the highest and lowest values within 1.5×IQR of the upper and lower quartiles. Points beyond whiskers represent outliers. Labels show sample size (N) and mean value (days).
+<strong>Plot 1</strong>: Referral received to Decision to Treat (DTT) Box-and-Whisker plot. Box represents the interquartile range (Q1–Q3). Horizontal line represents the median. Whiskers represent the highest and lowest values within 1.5×IQR of the upper and lower quartiles. Points beyond whiskers represent outliers. Labels show sample size (N) and mean value (days). N is the number of treatments with a valid interval (missing and negative values excluded); the value in brackets is the mean (days). Boxes are coloured by `r if (audit_financial_year) "financial" else "calendar"` year (see key). Dashed horizontal lines mark the 10-day (orange) and 21-day (red) waiting time standards.
 
 
-## Ablation DTT to Rx Times
+## Ablation DTT to Treatment Times
 
 ```{r dtt_rx_table, results='asis'}
 generateDTTtoRxTable <- function(doneData) {
@@ -998,17 +1054,6 @@ generateDTTtoRxTable <- function(doneData) {
     )
 }
 
-if (nYears == 1) {
-  generateDTTtoRxTable(rxDoneAuditData) |>
-    mutate(`Organ (n)` = paste0(Organ, " (N=", n, ")")) |>
-    select(`Organ (n)`, mean, median, `w31%`, `w45%`, `w60%`) |>
-    kbl(col.names = c("Organ Treated", "Mean time\n(SD)", "Median\n",
-                      "% within 31 days\n(Cancer std.)", "% within 45 days\n(Local std.)",
-                      "% within 60 days\n(Local std.)")) |>
-    add_header_above(data.frame(paste0("Time from DTT-to-Ablation (", yearBasisText, ")\n", auditPeriodText), 6)) |>
-    footnote(wait_time_exclusion_footnote(rxDoneAuditData, "DTT_Rx", "Missing DTT-to-Rx Dates:", "Excluded (negative DTT-to-Rx):")) |>
-    kable_styling(bootstrap_options = c("striped","condensed","responsive"), font_size = 9, full_width = TRUE)
-} else
 {
   dttRxMulti <- buildMultiYearTable(
     summarise_fn = generateDTTtoRxTable,
@@ -1026,7 +1071,7 @@ if (nYears == 1) {
   )
   
   col_headers  <- c("Organ Treated",
-    rep(c("N", "Mean\n(SD)", "Median\n", "% <=31 days", "% <=45 days", "% <=60 days"), nYears))
+    rep(c("N valid\n(of all Treatment)", "Mean\n(SD)", "Median\n", "% <=31 days", "% <=45 days", "% <=60 days"), nYears))
   span_headers <- c(setNames(1, " "), setNames(rep(6, nYears), yearLabels))
 
   dttRxMulti |>
@@ -1034,13 +1079,13 @@ if (nYears == 1) {
     kbl(col.names = col_headers) |>
     add_header_above(span_headers) |>
     add_header_above(setNames(length(col_headers), paste0("Time from DTT-to-Ablation (", yearBasisText, ")"))) |>
-    footnote(wait_time_exclusion_footnote(rxDoneAuditData, "DTT_Rx", "Missing DTT-to-Rx Dates:", "Excluded (negative DTT-to-Rx):")) |>
+    footnote(wait_time_exclusion_footnote(rxDoneAuditData, "DTT_Rx", "Missing DTT-to-Treatment Dates:", "Excluded (negative DTT-to-Treatment):")) |>
     kable_styling(bootstrap_options = c("striped","condensed","responsive"), font_size = 9, full_width = TRUE) |>
     add_year_separators(display_cols)
 }
 ```
 
-<strong>Table 2</strong>: Decision to Treat to Treatment Time (days). Mean (SD), median (in days) and percentage of referrals meeting defined time standards. * Significant difference compared with the preceding year (two-sided independent samples t-test, p < 0.05).
+<strong>Table 2</strong>: Decision to Treat to Treatment Time (days). Mean (SD), median (in days) and percentage of referrals meeting defined time standards. * Significant difference compared with the preceding year (two-sided independent samples t-test, p < 0.05). N = treatments with a valid (present, non-negative) interval, out of all treatments in that period; means, medians and percentages use the valid N only, and excluded IDs are listed in the footnote.
 
 ```{r dtt_rx_boxplot, warning=FALSE}
 buildMultiYearBoxplot(
@@ -1055,9 +1100,9 @@ buildMultiYearBoxplot(
 )
 ```
 
-<strong>Plot 2</strong>: Decision to Treat (DTT) to Treatment Date Box-and-Whisker plot. Box represents the interquartile range (Q1–Q3). Horizontal line represents the median. Whiskers represent the highest and lowest values within 1.5×IQR of the upper and lower quartiles. Points beyond whiskers represent outliers. Labels show sample size (N) and mean value (days).
+<strong>Plot 2</strong>: Decision to Treat (DTT) to Treatment Date Box-and-Whisker plot. Box represents the interquartile range (Q1–Q3). Horizontal line represents the median. Whiskers represent the highest and lowest values within 1.5×IQR of the upper and lower quartiles. Points beyond whiskers represent outliers. Labels show sample size (N) and mean value (days). N is the number of treatments with a valid interval (missing and negative values excluded); the value in brackets is the mean (days). Boxes are coloured by `r if (audit_financial_year) "financial" else "calendar"` year (see key). Dashed horizontal lines mark the 31-day (orange), 45-day (red) and 60-day (dark red) waiting time standards.
 
-## Ablation Referral to Rx Times
+## Ablation Referral to Treatment Times
 
 ```{r ref_rx_table, results='asis'}
 generateRefToRxTable <- function(doneData) {
@@ -1106,16 +1151,7 @@ generateRefToRxTable <- function(doneData) {
     )
 }
 
-if (nYears == 1) {
-  generateRefToRxTable(rxDoneAuditData) |>
-    mutate(`Organ (n)` = paste0(Organ, " (N=", n, ")")) |>
-    select(`Organ (n)`, mean, median, `w90%`) |>
-    kbl(col.names = c("Organ Treated", "Mean time\n(SD)", "Median\n",
-                      "% within 90 days\n(Local std.)")) |>
-    add_header_above(data.frame(paste0("Time from Referral Received-to-Ablation (", yearBasisText, ")\n", auditPeriodText), 4)) |>
-    footnote(wait_time_exclusion_footnote(rxDoneAuditData, "Ref_RxDone", "Missing Ref-to-Rx Dates:", "Excluded (negative Ref-to-Rx):")) |>
-    kable_styling(bootstrap_options = c("striped","condensed","responsive"), full_width = TRUE)
-} else {
+{
   refRxMulti <- buildMultiYearTable(
     summarise_fn = generateRefToRxTable,
     pct_cols     = c("w90%"),
@@ -1130,7 +1166,7 @@ if (nYears == 1) {
     )))
   )
   
-  col_headers  <- c("Organ Treated", rep(c("N", "Mean\n(SD)", "Median\n", "% <=90 days"), nYears))
+  col_headers  <- c("Organ Treated", rep(c("N valid\n(of all Treatment)", "Mean\n(SD)", "Median\n", "% <=90 days"), nYears))
   span_headers <- c(setNames(1, " "), setNames(rep(4, nYears), yearLabels))
 
   refRxMulti |>
@@ -1138,13 +1174,13 @@ if (nYears == 1) {
     kbl(col.names = col_headers) |>
     add_header_above(span_headers) |>
     add_header_above(setNames(length(col_headers), paste0("Time from Referral Received-to-Ablation (", yearBasisText, ")"))) |>
-    footnote(wait_time_exclusion_footnote(rxDoneAuditData, "Ref_RxDone", "Missing Ref-to-Rx Dates:", "Excluded (negative Ref-to-Rx):")) |>
+    footnote(wait_time_exclusion_footnote(rxDoneAuditData, "Ref_RxDone", "Missing Ref-to-Treatment Dates:", "Excluded (negative Ref-to-Treatment):")) |>
     kable_styling(bootstrap_options = c("striped","condensed","responsive"), font_size = 9, full_width = TRUE) |>
     add_year_separators(display_cols)
   }
 ```
 
-<strong>Table 3</strong>: Referral to Treatment Time (days). Mean (SD), median (in days) and percentage of referrals meeting defined time standards. * Significant difference compared with the preceding year (two-sided independent samples t-test, p < 0.05).
+<strong>Table 3</strong>: Referral to Treatment Time (days). Mean (SD), median (in days) and percentage of referrals meeting defined time standards. * Significant difference compared with the preceding year (two-sided independent samples t-test, p < 0.05). N = treatments with a valid (present, non-negative) interval, out of all treatments in that period; means, medians and percentages use the valid N only, and excluded IDs are listed in the footnote.
 
 ```{r ref_rx_boxplot, warning=FALSE}
 buildMultiYearBoxplot(
@@ -1155,9 +1191,9 @@ buildMultiYearBoxplot(
 )
 ```
 
-<strong>Plot 3</strong>: Referral Date to Treatment Date Box-and-Whisker plot. Box represents the interquartile range (Q1–Q3). Horizontal line represents the median. Whiskers represent the highest and lowest values within 1.5×IQR of the upper and lower quartiles. Points beyond whiskers represent outliers. Labels show sample size (N) and mean value (days).
+<strong>Plot 3</strong>: Referral Date to Treatment Date Box-and-Whisker plot. Box represents the interquartile range (Q1–Q3). Horizontal line represents the median. Whiskers represent the highest and lowest values within 1.5×IQR of the upper and lower quartiles. Points beyond whiskers represent outliers. Labels show sample size (N) and mean value (days). N is the number of treatments with a valid interval (missing and negative values excluded); the value in brackets is the mean (days). Boxes are coloured by `r if (audit_financial_year) "financial" else "calendar"` year (see key). The dashed red horizontal line marks the 90-day waiting time standard.
 
-## Clock Stops causing negative Referral to DTT and DTT to Rx times
+## Clock Stops causing negative Referral to DTT and DTT to Treatment times
 
 ```{r negative_clockstop}
 negativeClockstop <- rxDoneAuditData |>
@@ -1174,7 +1210,7 @@ if (nrow(negativeClockstop) > 0) {
         "ID",
         "Organ Treated",
         "Referral to DTT\n(days)",
-        "DTT to Rx\n(days)",
+        "DTT to Treatment\n(days)",
         "Clock Stop Pre DTT\n(days)",
         "Clock Stop Post DTT\n(days)"
       )
@@ -1185,7 +1221,7 @@ if (nrow(negativeClockstop) > 0) {
     ) |>
     column_spec(1, width = "12em")
 } else {
-  cat("No negative referral-to-DTT or DTT-to-Rx intervals identified.")
+  cat("No negative referral-to-DTT or DTT-to-Treatment intervals identified.")
 }
 ```
 
@@ -1259,11 +1295,57 @@ rxDoneAuditData |>
 
 ## Time to Treatment Plot
 
-```{r ttt_plot}
-rxDoneAuditDataplot <- commonRxDonePlot(rxDoneAuditData) +
-  ggtitle("Time to Treatment")
-rxDoneAuditDataplot
+```{r ttt_plot, fig.height=9}
+tttLevels <- c("Ref to DTT", "DTT to Treatment", "Ref to Treatment", "Clock stops (days stopped)")
+
+tttData <- rxDoneAuditData |>
+  transmute(
+    RxDate = as.Date(RxDate),
+    stopPre  = coalesce(abs(ClockStopDaysPreDTT), 0) > 0,
+    stopPost = coalesce(abs(ClockStopDaysPostDTT), 0) > 0,
+    `Ref to DTT` = Ref_DTT, `DTT to Treatment` = DTT_Rx, `Ref to Treatment` = Ref_RxDone,
+    `Clock Stops Pre-DTT`  = abs(ClockStopDaysPreDTT),
+    `Clock Stops Post-DTT` = abs(ClockStopDaysPostDTT)
+  ) |>
+  tidyr::pivot_longer(-c(RxDate, stopPre, stopPost), names_to = "series", values_to = "days") |>
+  filter(!is.na(days), days >= 0, !(grepl("Clock", series) & days == 0)) |>
+  mutate(stopped = case_when(
+           series == "Ref to DTT" ~ stopPre,     # pre-DTT stop
+           series == "DTT to Treatment"  ~ stopPost,    # post-DTT stop
+           series == "Ref to Treatment"  ~ stopPre | stopPost,
+           TRUE ~ FALSE),
+         panel = factor(if_else(grepl("Clock", series), tttLevels[4], series),
+                        levels = tttLevels))
+
+# the three waiting-time panels share one y range; clock stops have their own
+waitMax <- max(tttData$days[!grepl("Clock", tttData$series)], 0)
+sameScale <- tibble::tibble(
+  panel = factor(tttLevels[1:3], levels = tttLevels),
+  RxDate = auditStart, days = waitMax
+)
+
+ggplot(tttData, aes(RxDate, days, colour = series)) +
+  geom_blank(data = sameScale, aes(RxDate, days), inherit.aes = FALSE) +
+  geom_point(size = 1.5) +
+  geom_point(data = filter(tttData, stopPre, series %in% c("Ref to DTT", "Ref to Treatment")),
+             shape = 21, size = 4, stroke = 1, colour = "purple", fill = NA) +
+  geom_point(data = filter(tttData, stopPost, series %in% c("DTT to Treatment", "Ref to Treatment")),
+             shape = 21, size = 5.2, stroke = 1, colour = "deepskyblue", fill = NA) +
+  facet_wrap(~panel, ncol = 1, scales = "free_y") +
+  scale_colour_manual(
+    name = "Treated Patients:",
+    values = c("Ref to DTT" = "red", "DTT to Treatment" = "goldenrod2",
+               "Ref to Treatment" = "green3", "Clock Stops Pre-DTT" = "purple",
+               "Clock Stops Post-DTT" = "deepskyblue")) +
+  scale_x_date(date_breaks = "1 month", date_labels = "%b-%y",
+               limits = c(auditStart, auditEnd)) +
+  labs(title = "Time to Treatment",
+       subtitle = "Circles mark clock stops: purple = pre-DTT, blue = post-DTT", x = "Treatment Date", y = "Number of Days") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "bottom")
 ```
+
+<strong>Plot 4</strong>: Time to treatment for each treated patient, by treatment date. Each point is one treatment. From top to bottom, panels show the referral-to-decision-to-treat (DTT) interval (red), the DTT-to-treatment interval (yellow), the referral-to-treatment interval (green), and the number of days the clock was stopped before DTT (purple) and after DTT (blue). The first three panels share the same y-axis range. Purple rings mark treatments with a clock stop before DTT and blue rings mark treatments with a clock stop after DTT. Treatments with a missing or negative interval are not plotted.
 
 
 ## Treatment Volume Plot
@@ -1278,50 +1360,188 @@ volumePlotDuration <- if (auditEnd <= monthlyEnd) {
   "quarter"
 }
 
-makeRxVolumePlot(rxDoneAuditData, volumePlotDuration)
+relabel(makeRxVolumePlot(rxDoneAuditData, volumePlotDuration))
 ```
+
+<strong>Plot 5</strong>: Number of treatments performed per `r volumePlotDuration`, by treatment date, over the audit period (`r auditPeriodText`).
+<!-- CHECK: legend written without sight of makeRxVolumePlot(); add bar/colour description (e.g. stacked by organ) if applicable. -->
 
 ## Organ Treatment Piechart
 
 ```{r organ_pie}
-rxDoneAuditData %>%
-  group_by(Organ) %>%
-  summarise(n = n()) %>%
+rxDoneAuditData |>
+  count(Organ) |>
   mutate(
-    prop   = n / sum(.$n) * 100,
-    ypos   = cumsum(prop) - 0.5 * prop,
-    Organ = paste0(Organ, " (N=", n, ")")
-  ) %>%
-  ggplot(aes(x = "", y = n, fill = Organ)) +
-  geom_bar(stat = "identity", width = 1, color = "white") +
+    pct    = sprintf("%.0f%%", 100 * n / sum(n)),
+    legend = paste0(Organ, " (N=", n, ")")
+  ) |>
+  ggplot(aes(x = "", y = n, fill = legend)) +
+  geom_col(width = 1, colour = "white", linewidth = 1) +
+  geom_text(aes(label = pct), position = position_stack(vjust = 0.5),
+            size = 4, fontface = "bold") +
   coord_polar("y", start = 0) +
   theme_void() +
-  scale_fill_brewer(palette = "Set1", name = "Tumour Type")
+  scale_fill_brewer(palette = "Set2", name = "Tumour Type")
 ```
+
+<strong>Plot 6</strong>: Proportion of treatments by organ treated over the audit period. Percentages on each segment are the share of all treatments; the key gives the organ (with primary/secondary subtype where split) and the number of treatments (N).
 
 ## Wait time plots
 
 ```{r wait_time_plots, warning=FALSE}
-referralTimes <- processWaitTimesPerPeriod(
-  rxDoneAuditData, rxWaitAuditData,
-  audit_start_date, audit_end_date, "month"
-)
+# Each interval gets its own input containing only records with a valid
+# (present, non-negative) value, so the plotting helpers cannot count a
+# blank as 0 days or average in a negative (mis-dated) interval.
+waitTimesFor <- function(col) {
+  processWaitTimesPerPeriod(
+    rxDoneAuditData |> filter(!is.na(.data[[col]]), .data[[col]] >= 0),
+    rxWaitAuditData,
+    audit_start_date, audit_end_date, "month"
+  )
+}
+
+refToDTTTimes <- waitTimesFor("Ref_DTT")
+dttToRxTimes  <- waitTimesFor("DTT_Rx")
+
+refToTreatmentCountPlot <- function() {
+  lv <- c("Missing data (excluded from analyses)", ">90 days", "\u226490 days")
+  rxDoneAuditData |>
+    mutate(
+      Month  = lubridate::floor_date(as.Date(RxDate), "month"),
+      Status = factor(case_when(
+        is.na(Ref_RxDone) | Ref_RxDone < 0 ~ lv[1],
+        Ref_RxDone > 90 ~ lv[2],
+        TRUE ~ lv[3]), levels = lv)
+    ) |>
+    ggplot(aes(Month, fill = Status)) +
+    geom_bar(width = 25, alpha = 0.8) +
+    scale_fill_manual(name = "Breach Status", drop = FALSE,
+                      values = setNames(c("grey55", "#F8766D", "#00BFC4"), lv)) +
+    scale_x_date(date_breaks = "1 month", date_labels = "%b-%y") +
+    labs(title = paste0("Ref-Treatment Count (Treatment Date, By Month)\n(Generated ",
+                        format(Sys.time(), "%a %b %d %Y %X"), ")"),
+         x = NULL, y = "Number of Patients") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          legend.position = "right")
+}
+
+legendRight <- function(p) {
+  if (inherits(p, "ggplot")) p + theme(legend.position = "right") else p
+}
+
+meanPlot <- function(col, name, limits) {
+  cols <- switch(length(limits), "red", c("orange", "red"),
+                 c("orange", "hotpink", "red"))
+  bandNames <- if (length(limits) == 1) {
+    c(paste0("\u2264", limits, " days"), paste0(">", limits, " days"))
+  } else {
+    c(paste0("\u2264", limits[1], " days"),
+      paste0(">", head(limits, -1), " to ", tail(limits, -1), " days"),
+      paste0(">", tail(limits, 1), " days"))
+  }
+
+  stats <- rxDoneAuditData |>
+    mutate(
+      Month = lubridate::floor_date(as.Date(RxDate), "month"),
+      days  = if_else(.data[[col]] < 0, NA_real_, as.numeric(.data[[col]]))
+    ) |>
+    group_by(Month) |>
+    summarise(Treated = n(), N = sum(!is.na(days)),
+              Mean = mean(days, na.rm = TRUE), SD = sd(days, na.rm = TRUE),
+              .groups = "drop") |>
+    mutate(
+      excl  = Treated - N,
+      pctExcl = 100 * excl / Treated,
+      lower = pmax(Mean - coalesce(SD, 0), 0),
+      upper = Mean + coalesce(SD, 0),
+      top   = if_else(N > 0, pmax(upper, Treated), as.numeric(Treated)),
+      label = paste0("N=", N,
+                     if_else(excl > 0, paste0(" (", excl, " excl)"), ""),
+                     if_else(is.na(SD), "", sprintf(", SD %.1f", SD))),
+      band  = factor(bandNames[findInterval(Mean, limits, left.open = TRUE) + 1],
+                     levels = bandNames),
+      run   = cumsum(N == 0)          # no line across months with no data
+    )
+  used <- filter(stats, N > 0)
+
+  br   <- pretty(c(0, max(c(stats$upper, stats$Treated, limits), na.rm = TRUE)), n = 12)
+  ceil <- max(br)
+  stats$from <- if_else(stats$N > 0, stats$upper, as.numeric(stats$Treated))
+
+  ggplot(stats, aes(Month)) +
+    annotate("rect", xmin = as.Date(-Inf), xmax = as.Date(Inf),
+             ymin = -Inf, ymax = ceil, fill = "grey92") +
+    geom_hline(yintercept = br[br < ceil], colour = "white", linewidth = 0.4) +
+    # thin leader from each month's data up to its label
+    geom_segment(aes(xend = Month, y = from, yend = ceil),
+                 colour = "white", linewidth = 0.3) +
+    geom_col(aes(y = Treated, fill = pctExcl), width = 25, alpha = 0.6) +
+    geom_hline(yintercept = limits, linetype = "dashed", colour = cols) +
+    geom_errorbar(data = used, aes(ymin = lower, ymax = upper),
+                  width = 8, colour = "grey30") +
+    geom_line(data = used, aes(y = Mean, group = run), colour = "grey50") +
+    geom_point(data = used, aes(y = Mean, colour = band), size = 2.8,
+               show.legend = TRUE) +
+    scale_colour_manual(name = "Mean waiting time", drop = FALSE,
+                        values = setNames(c("green3", cols), bandNames)) +
+    annotate("text", x = as.Date(Inf), y = limits, label = paste(limits, "days"),
+             hjust = 1.05, vjust = -0.4, size = 3, colour = "black") +
+    guides(fill = guide_colourbar(order = 1), colour = guide_legend(order = 2)) +
+    geom_text(aes(y = 1.02 * ceil, label = label),
+              angle = 90, hjust = 0, vjust = 0.5, size = 2.7) +
+    scale_fill_gradient(low = "steelblue1", high = "grey15", limits = c(0, 100),
+                        name = "% excluded") +
+    scale_x_date(breaks = stats$Month, date_labels = "%b-%y",
+                 expand = expansion(mult = c(0.02, 0.09))) +
+    scale_y_continuous(breaks = br, minor_breaks = NULL,
+                       expand = expansion(mult = c(0.02, 0.52))) +
+    labs(title = paste0(name, " Mean (Treatment Date, By Month)\n(Generated ",
+                        format(Sys.time(), "%a %b %d %Y %X"), ")"),
+         x = NULL, y = "Number of Days",
+         caption = paste("Points: mean; whiskers: \u00b11 SD; bars: number treated.",
+                         "Excl = excluded due to missing data.")) +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1),
+          panel.background = element_blank(), panel.grid = element_blank())
+}
 ```
 
-```{r refToDTTMeanPlot, warning=FALSE}
-refToDTTMeanPlot(referralTimes, "Month", selectedGroup = "Ablation Date")
-refToDTTCountPlot(referralTimes, "Month", selectedGroup = "Ablation Date")
+```{r refToDTTMeanPlot, warning=FALSE, fig.height=5.5}
+meanPlot("Ref_DTT", "Ref-DTT", c(10, 21))
 ```
 
-```{r dttToRxMeanPlot, warning=FALSE}
-dttToRxMeanPlot(referralTimes, "Month", selectedGroup = "Ablation Date")
-dttToRxCountPlot(referralTimes, "Month", selectedGroup = "Ablation Date")
+<strong>Plot 7</strong>: Mean time from referral received to decision to treat (DTT) by month of treatment. Points show the monthly mean (days) and whiskers show ±1 standard deviation (SD) of the interval across treatments in that month; the grey line joins consecutive months with data, and months with no valid interval have no point. Points are coloured according to the monthly mean relative to the waiting time standards: green, ≤10 days; orange, >10 to 21 days; red, >21 days. Dashed horizontal lines mark the 10-day (orange) and 21-day (red) standards. Bars show the total number of treatments in the month (read on the same axis) and are shaded from light blue (0% excluded) to dark grey (100% excluded) by the percentage of treatments excluded because the interval was missing or invalid (negative, or no referral date). Labels above each month give N (treatments with a valid interval), the number excluded (excl) and the SD; the SD is not shown when only one valid interval is available.
+
+```{r refToDTTCountChunk, warning=FALSE, fig.height=5.5}
+legendRight(relabel(refToDTTCountPlot(refToDTTTimes, "Month", selectedGroup = "Ablation Date")))
 ```
 
-```{r refToRxMeanPlot, warning=FALSE}
-refToRxMeanPlot(referralTimes, "Month", selectedGroup = "Ablation Date")
-refToRxCountPlot(referralTimes, "Month", selectedGroup = "Ablation Date")
+<strong>Plot 8</strong>: Number of treated patients per month (by treatment date) with a valid referral-to-DTT interval, in relation to the 10-day and 21-day waiting time standards.
+<!-- CHECK: legend written without sight of refToDTTCountPlot(); confirm bar colours/categories and edit. -->
+
+```{r dttToRxMeanPlot, warning=FALSE, fig.height=5.5}
+meanPlot("DTT_Rx", "DTT-Treatment", c(31, 45, 60))
 ```
+
+<strong>Plot 9</strong>: Mean time from decision to treat (DTT) to treatment by month of treatment. Points show the monthly mean (days) and whiskers show ±1 standard deviation (SD) of the interval across treatments in that month; the grey line joins consecutive months with data, and months with no valid interval have no point. Points are coloured according to the monthly mean relative to the waiting time standards: green, ≤31 days; orange, >31 to 45 days; pink, >45 to 60 days; red, >60 days. Dashed horizontal lines mark the 31-day (orange), 45-day (pink) and 60-day (red) standards. Bars show the total number of treatments in the month (read on the same axis) and are shaded from light blue (0% excluded) to dark grey (100% excluded) by the percentage of treatments excluded because the interval was missing or invalid (negative, or no referral date). Labels above each month give N (treatments with a valid interval), the number excluded (excl) and the SD; the SD is not shown when only one valid interval is available.
+
+```{r dttToRxCountChunk, warning=FALSE, fig.height=5.5}
+legendRight(relabel(dttToRxCountPlot(dttToRxTimes, "Month", selectedGroup = "Ablation Date")))
+```
+
+<strong>Plot 10</strong>: Number of treated patients per month (by treatment date) with a valid DTT-to-treatment interval, in relation to the 31-, 45- and 60-day waiting time standards.
+<!-- CHECK: legend written without sight of dttToRxCountPlot(); confirm bar colours/categories and edit. -->
+
+```{r refToRxMeanPlot, warning=FALSE, fig.height=5.5}
+meanPlot("Ref_RxDone", "Ref-Treatment", 90)
+```
+
+<strong>Plot 11</strong>: Mean time from referral received to treatment by month of treatment. Points show the monthly mean (days) and whiskers show ±1 standard deviation (SD) of the interval across treatments in that month; the grey line joins consecutive months with data, and months with no valid interval have no point. Points are coloured according to the monthly mean relative to the waiting time standards: green, ≤90 days; red, >90 days. The dashed red horizontal line marks the 90-day standard. Bars show the total number of treatments in the month (read on the same axis) and are shaded from light blue (0% excluded) to dark grey (100% excluded) by the percentage of treatments excluded because the interval was missing or invalid (negative, or no referral date). Labels above each month give N (treatments with a valid interval), the number excluded (excl) and the SD; the SD is not shown when only one valid interval is available.
+
+```{r refToRxCountChunk, warning=FALSE, fig.height=5.5}
+refToTreatmentCountPlot()
+```
+
+<strong>Plot 12</strong>: Number of treated patients per month (by treatment date), coloured by referral-to-treatment status: ≤90 days (teal), >90 days (red), or missing/invalid and excluded from analyses (grey).
 
 ## Long waits
 
@@ -1381,4 +1601,3 @@ if (file.exists(logo_src)) {
 <br>
 Audit Report Developers: Dr. Andrew Thornton, Dr. Paul Lyon<br>
 TARGET-UK Lead: Dr. Paul Lyon, FRCR
-

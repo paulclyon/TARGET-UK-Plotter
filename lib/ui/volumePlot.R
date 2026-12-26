@@ -59,11 +59,9 @@ volumePlotTab <- function() {
         )
       )
     ),
-    fluidRow(box(
-      width = 12,
-      plotlyOutput("plotVolume"),
-      tableOutput("volumeSummaryTable")
-    )),
+    fluidRow(box(width = 12, plotlyOutput("plotVolume", height = "450px"))),
+    fluidRow(box(width = 12, title = "Treatment volume by organ and year",
+                 tableOutput("volumeSummaryTable"))),
     detectHeightJS("volumeplots", "plotVolume")
   )
 }
@@ -109,28 +107,36 @@ volumePlotServer <- function(input, output, session, api, tariff, plots)
 
   output$volumeSummaryTable <- renderTable({
     
-    volumeData <- filteredRxDoneData()
+    volumeData <- filteredRxDoneData() |>
+      filter(!is.na(RxDate)) |>
+      mutate(Year = as.character(lubridate::year(RxDate)))
     
-    organCounts <- volumeData |>
-      count(Organ, name = "Treated")
+    req(nrow(volumeData) > 0)
     
-    bind_rows(
-      tibble(
-        Organ = "All Organs",
-        Treated = nrow(volumeData)
-      ),
-      organCounts
-    ) |>
-      rename(
-        `Organ Treated` = Organ,
-        `Number Treated` = Treated
-      )
+    years <- sort(unique(volumeData$Year))
+    
+    # One row per organ, one column per year, plus a row total
+    byOrgan <- volumeData |>
+      count(Organ, Year, name = "Treated") |>
+      tidyr::pivot_wider(
+        names_from  = Year,
+        values_from = Treated,
+        values_fill = 0L
+      ) |>
+      arrange(Organ) |>
+      select(Organ, all_of(years)) |>
+      mutate(Total = as.integer(rowSums(across(all_of(years)))))
+    
+    # Column totals (per year and grand total), shown as the last row
+    totals <- byOrgan |>
+      summarise(across(all_of(c(years, "Total")), sum)) |>
+      mutate(Organ = "All Organs")
+    
+    bind_rows(byOrgan, totals) |>
+      select(Organ, everything()) |>
+      rename(`Organ Treated` = Organ)
     
   }, striped = TRUE, bordered = TRUE, spacing = "s",
-  align = "lc", width = "50%")
-  
-  # ? Not sure what this for ?
-  finalVolumePlotInput <- reactive({
-    volumePlot
-  })
+  align = "l", width = "80%")
+
 }

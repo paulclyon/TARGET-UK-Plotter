@@ -136,6 +136,21 @@ if (nrow(rxWaitReportData) > 0) {
 }
 ```
 
+```{r waitingListTableLegend, echo = FALSE, results = 'asis'}
+if (nrow(rxWaitReportData) > 0) {
+  cat(paste0(
+    "\n\n**Table 1**: Current treatment waiting list for referrals received between ",
+    format(reportStart, "%d %b %Y"), " and ", format(reportEnd, "%d %b %Y"),
+    " (organs: ", paste(report_organs, collapse = ", "), "). ",
+    "Each row is one referral awaiting treatment. Days since referral is the number of days since the referral was received. ",
+    "Clock stop days is the total number of days the referral clock has been stopped, before and after the decision to treat (DTT) combined. ",
+    "TCI (to come in) is the planned treatment date; TCI dates shown in green have already passed (see notes below). ",
+    "Blank cells indicate that no date has been recorded.",
+    if (reportAnonymised) " Patient identifiers and dates have been anonymised." else "",
+    "\n\n"))
+}
+```
+
 Notes on TCI Table:
 <ul>
   <li>TCI dates in <span style="color: #90EE90">green</span> have expired, please check/update source data treatment date.</li>
@@ -153,6 +168,17 @@ if (nrow(rxClockStopData) > 0)
   if (reportAnonymised) if ("ID" %in% names(rxClockStopData)) rxClockStopData$ID <- anonymise_ptid(rxClockStopData$ID)
   kbl(rxClockStopData, caption=paste('Waiting List Clock Stops (Created ',generatedTime,')',sep="")) %>%
     kable_styling()
+}
+```
+
+```{r clockStopTableLegend, echo = FALSE, results = 'asis'}
+if (nrow(rxClockStopData) > 0) {
+  cat(paste0(
+    "\n\n**Table 2**: Clock stops recorded for patients on the waiting list. ",
+    "For each patient the table gives the number of days the clock was stopped before the decision to treat (Pre-DTT) and after it (Post-DTT), ",
+    "with the reason recorded for the stop. Only patients with at least one clock stop are listed.",
+    if (reportAnonymised) " Patient identifiers have been anonymised." else "",
+    "\n\n"))
 }
 ```
 
@@ -278,6 +304,15 @@ if (isChromeInstalled())
     ))
   }
 
+  # Figure legend (markdown so it renders in both HTML and PDF output).
+  # CHECK: written without sight of makeTciCalendar()/getTciCalendarKey(); edit if the calendar shows something different.
+  cat(paste0(
+    "\n\n**Figure 1**: Booking calendars of planned treatment dates (TCI) for ",
+    format(tciThisMonth, "%B %Y"), " and ", format(tciNextMonth, "%B %Y"),
+    ", for the organs included in this report. Colours and symbols are explained in the key above the calendars.",
+    if (reportAnonymised) " Patient identifiers have been anonymised." else "",
+    "\n\n"))
+
   # debug: list created files
   #cat("<p>Saved files (tempdir):</p><ul>")
   #cat(sprintf("<li>%s</li>", normalizePath(html_this)))
@@ -299,6 +334,8 @@ Organs included: `r paste(report_organs)`<br>
 makeWaitingListPlot(report_start_date, report_end_date, report_organs)
 ```
 
+**Figure 2**: Monthly treatment waiting list for referrals received between `r format(reportStart, "%d %b %Y")` and `r format(reportEnd, "%d %b %Y")` (organs: `r paste(report_organs, collapse = ", ")`). Grey bars show the number of patients referred in each month and light green bars the number treated. The red line shows the number of patients on the waiting list after each month's referrals and treatments (cumulative referrals minus treatments). The dotted purple vertical line marks the date the report was generated.
+
 ## Treatment Capacity Heatmaps (`r paste(format(report_start_date,"%Y"),'-',format(report_start_date+365,"%Y"))`)
 
 Includes both treated and TCI dates for all organs<br>
@@ -306,9 +343,14 @@ Includes both treated and TCI dates for all organs<br>
 makeCalendarHeatmap(report_start_date, report_organs, TRUE, anonymised = reportAnonymised)
 ```
 
+**Figure 3**: Treatment capacity calendar heatmap for the 12 months from `r format(reportStart, "%d %b %Y")`, including both completed treatments and planned (TCI) treatment dates. Each cell represents one day and is shaded by the number of treatments performed or booked on that day, so darker cells indicate busier treatment lists.
+<!-- CHECK: legend written without sight of makeCalendarHeatmap(); confirm what the cell shading and any empty cells represent. -->
+
 ```{r tciCalendarNextYear, echo = FALSE, warning = FALSE}
 makeCalendarHeatmap(as.Date(report_start_date) + 365, report_organs, TRUE, anonymised = reportAnonymised)
 ```
+
+**Figure 4**: Treatment capacity calendar heatmap for the following 12 months from `r format(reportStart + 365, "%d %b %Y")`, constructed as for Figure 3.
 
 
 
